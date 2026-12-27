@@ -2559,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "image",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytemuck",

@@ -6,9 +6,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
-use overlayrics_core::anim::{
-    self, focus_side_adjust, Easing, FocusConfig, FocusLook, PartState, ScrollRole,
-};
+use overlayrics_core::anim::{self, FocusConfig, FocusLook};
 use overlayrics_core::color::Rgba;
 use overlayrics_core::config::Style;
 use overlayrics_core::model::{LyricLine, LyricWord, LyricsDoc, SyncLevel};
@@ -302,6 +300,92 @@ fn scale_quads(quads: &mut [GlyphDraw], scale: f32, cx: f32, cy: f32) {
     }
 }
 
+/// Paint of one glyph or timed unit under the Apple Music sweep: unsung
+/// before the word starts, sung once it ends, and a soft feathered edge that
+/// travels left to right between the two. Returns the paint and the sweep
+/// edges when the edge crosses the unit.
+#[allow(clippy::too_many_arguments)]
+fn apple_paint(
+    t_ms: f32,
+    start_ms: f32,
+    end_ms: f32,
+    x0: f32,
+    x1: f32,
+    feather_px: f32,
+    unsung: [f32; 4],
+    sung: [f32; 4],
+) -> (Paint, Option<(f32, f32)>) {
+    let progress = anim::apple_sweep_progress(t_ms, start_ms, end_ms);
+    if progress <= 0.0 {
+        let paint = Paint {
+            a: unsung,
+            b: unsung,
+            sweep: [0.0, 0.0],
+            use_sweep: false,
+            blur: 0.0,
+        };
+        (paint, None)
+    } else if progress >= 1.0 {
+        let paint = Paint {
+            a: sung,
+            b: sung,
+            sweep: [0.0, 0.0],
+            use_sweep: false,
+            blur: 0.0,
+        };
+        (paint, None)
+    } else {
+        let (b0, b1) = anim::apple_sweep_bounds(x0, x1, feather_px, progress);
+        let paint = Paint {
+            a: unsung,
+            b: sung,
+            sweep: [b0, b1],
+            use_sweep: true,
+            blur: 0.0,
+        };
+        (paint, Some((b0, b1)))
+    }
+}
+
+/// Transform of one letter of a held (emphasized) word: scale and push around
+/// the letter, plus the combined float lift (all in em converted to pixels).
+fn apple_char_transform(
+    gx: f32,
+    gy: f32,
+    gw: f32,
+    gh: f32,
+    font_px: f32,
+    c: anim::AppleChar,
+) -> Transform {
+    Transform {
+        x_scale: c.scale,
+        y_scale: c.scale,
+        pivot_x: gx + gw * 0.5,
+        pivot_y: gy + gh,
+        dx: c.dx_em * font_px,
+        lift_y: -(c.lift_em + c.float_em) * font_px,
+    }
+}
+
+/// Transform of a normal (non-emphasized) word: a pure upward float.
+fn apple_float_transform(
+    gx: f32,
+    gy: f32,
+    gw: f32,
+    gh: f32,
+    font_px: f32,
+    lift_em: f32,
+) -> Transform {
+    Transform {
+        x_scale: 1.0,
+        y_scale: 1.0,
+        pivot_x: gx + gw * 0.5,
+        pivot_y: gy + gh,
+        dx: 0.0,
+        lift_y: -lift_em * font_px,
+    }
+}
+
 /// Push the outline copies of one glyph into the under layer (drawn before
 /// the glows and the glyphs).
 fn push_outline(
@@ -380,18 +464,27 @@ fn find_span<T>(spans: &[(usize, usize, T)], pos: usize) -> Option<usize> {
         .or_else(|| spans.iter().rposition(|(s, _, _)| pos >= *s))
 }
 
+/// Spring-driven scroll state: `pos` is the screen-space top of the active
+/// row and `vel` its velocity in pixels per second.
 #[derive(Clone, Copy, Default)]
 struct ScrollState {
     fingerprint: u64,
     active: Option<usize>,
-    prev: Option<usize>,
-    anim_start: f32,
+    pos: f32,
+    vel: f32,
     last_ms: f32,
     initialized: bool,
+    /// Fractional row index of the visual focus. It glides from the old
+    /// active row to the new one over [`anim::APPLE_FOCUS_TRANSITION_MS`], so
+    /// each row's opacity, blur and scale transition smoothly.
+    focus_pos: f32,
+    focus_from: f32,
+    focus_target: f32,
+    focus_start_ms: f32,
 }
 
 /// Which lyric line is active, and which one just stopped being active, so
-/// its highlight can fade out over 500 ms like in Better Lyrics.
+/// its highlight can cross-fade out over 400 ms as in Apple Music.
 #[derive(Clone, Copy, Default)]
 struct HighlightTrack {
     doc_fp: u64,
@@ -535,7 +628,7 @@ pub struct SceneBuilder {
     layouts: HashMap<LayoutKey, Buffer>,
     atlas_size: u32,
     atlas: HashMap<cosmic_text::CacheKey, AtlasEntry>,
-    glow_atlas: HashMap<cosmic_text::CacheKey, Option<AtlasEntry>>,
+    glow_atlas: HashMap<(cosmic_text::CacheKey, u32), Option<AtlasEntry>>,
     atlas_x: u32,
     atlas_y: u32,
     atlas_row: u32,
@@ -594,7 +687,7 @@ impl SceneBuilder {
     }
 
     /// Remaining highlight (`1..0`) of a line that stopped being active less
-    /// than 500 ms ago.
+    /// than 400 ms ago.
     fn exit_fade(&self, doc_fp: u64, line_idx: usize, t_ms: f32) -> f32 {
         let hl = &self.highlight;
         if !hl.valid || hl.doc_fp != doc_fp || hl.prev != Some(line_idx) {
@@ -603,7 +696,7 @@ impl SceneBuilder {
         if t_ms < hl.prev_left_ms {
             return 0.0;
         }
-        anim::fade_out(t_ms - hl.prev_left_ms)
+        anim::exit_fade(t_ms - hl.prev_left_ms)
     }
 
     /// Build one frame. Retries once if the glyph atlas filled up.
@@ -771,27 +864,30 @@ impl SceneBuilder {
         Some(entry)
     }
 
-    /// Blurred copy of a glyph, used for the highlight halo. `sigma_px` is the
-    /// Gaussian standard deviation in physical pixels; the entry is cached in
-    /// the atlas and expanded by the halo radius on every side.
+    /// Blurred copy of a glyph, used for the bloom and the emphasis halo.
+    /// `sigma_px` is the Gaussian standard deviation in physical pixels; the
+    /// entry is cached in the atlas per glyph and per quarter-pixel sigma and
+    /// expanded by the halo radius on every side.
     fn ensure_glow(&mut self, key: &cosmic_text::CacheKey, sigma_px: f32) -> Option<AtlasEntry> {
         if self.reset_requested {
             return None;
         }
-        if let Some(entry) = self.glow_atlas.get(key) {
+        let bucket = (sigma_px.max(0.5) * 4.0).round() as u32;
+        let gkey = (*key, bucket);
+        if let Some(entry) = self.glow_atlas.get(&gkey) {
             return *entry;
         }
         let Some((left, top, w, h, data)) = self.swash_image(key) else {
-            self.glow_atlas.insert(*key, None);
+            self.glow_atlas.insert(gkey, None);
             return None;
         };
         let count = (w * h) as usize;
         if data.len() != count {
             // Colour glyphs (emoji) are drawn without a halo.
-            self.glow_atlas.insert(*key, None);
+            self.glow_atlas.insert(gkey, None);
             return None;
         }
-        let sigma = sigma_px.max(1.0);
+        let sigma = (bucket as f32 / 4.0).max(1.0);
         let pad = (sigma * 2.2).ceil() as u32;
         let gw = w + pad * 2;
         let gh = h + pad * 2;
@@ -805,7 +901,7 @@ impl SceneBuilder {
         let blurred = gaussian_blur(&plane, gw as usize, gh as usize, sigma);
         let peak = blurred.iter().fold(0.0f32, |m, v| m.max(*v));
         if peak <= 1e-4 {
-            self.glow_atlas.insert(*key, None);
+            self.glow_atlas.insert(gkey, None);
             return None;
         }
         let (ax, ay) = self.alloc_atlas_rect(gw, gh)?;
@@ -823,7 +919,7 @@ impl SceneBuilder {
             h: gh,
             data: pixels,
         });
-        self.glow_atlas.insert(*key, Some(entry));
+        self.glow_atlas.insert(gkey, Some(entry));
         Some(entry)
     }
 
@@ -1424,6 +1520,63 @@ impl SceneBuilder {
     // Lyric line drawing
     // ------------------------------------------------------------------
 
+    /// Bloom and emphasis halo of one glyph on the active line: only the
+    /// already-sung part glows, and a held word adds the per-letter halo.
+    #[allow(clippy::too_many_arguments)]
+    fn push_apple_glow(
+        &mut self,
+        sets: &mut EmitSets,
+        ctx: &Ctx<'_, '_>,
+        spec: &LineSpec<'_>,
+        raw: &RawGlyph,
+        tr: Transform,
+        gx: f32,
+        gw: f32,
+        progress: f32,
+        sweep: Option<(f32, f32)>,
+        emphasis: Option<anim::AppleChar>,
+        alpha_mul: f32,
+    ) {
+        if !spec.draw_glow || spec.is_bg {
+            return;
+        }
+        let coverage = match sweep {
+            Some((b0, b1)) => ((gx + gw * 0.5 - b0) / (b1 - b0).max(1.0)).clamp(0.0, 1.0),
+            None => {
+                if progress >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        };
+        if coverage <= 0.01 {
+            return;
+        }
+        let bloom = anim::APPLE_BASE_GLOW_ALPHA * coverage * alpha_mul;
+        let (alpha, sigma_px) = match emphasis {
+            Some(c) if c.glow_alpha > 0.015 => (
+                (bloom * 0.5 + c.glow_alpha * coverage * alpha_mul).min(1.0),
+                (spec.font_px * c.glow_radius_em * 0.5).max(1.0),
+            ),
+            _ => (bloom, (spec.font_px * anim::APPLE_BLOOM_SIGMA_EM).max(1.0)),
+        };
+        if alpha <= 0.015 {
+            return;
+        }
+        if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma_px) {
+            let color = ctx.col(spec.sung, alpha);
+            let paint = Paint {
+                a: color,
+                b: color,
+                sweep: [0.0, 0.0],
+                use_sweep: false,
+                blur: 0.0,
+            };
+            sets.glows.push(quad(raw, &ge, paint, tr, (0.0, 0.0)));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_line(&mut self, scene: &mut Scene, ctx: &Ctx<'_, '_>, spec: &LineSpec<'_>) -> f32 {
         let shaped = self.shape_text(
@@ -1452,7 +1605,14 @@ impl SceneBuilder {
         let word_highlight =
             spec.active && spec.synced && spec.word_level && !spec.words.is_empty();
         let line_highlight = spec.active && spec.synced && !word_highlight;
-        let alpha_mul = if spec.is_bg { 0.85 } else { 1.0 };
+        // The active line fades in while the focus settles on it.
+        let focus_in = if spec.active && !spec.is_bg {
+            spec.focus_opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let alpha_mul = if spec.is_bg { 0.85 } else { 1.0 } * focus_in;
+        let feather_px = spec.font_px * anim::APPLE_WORD_FEATHER_EM;
 
         let mut sets = EmitSets::default();
         let outline_alpha = if spec.active {
@@ -1476,7 +1636,7 @@ impl SceneBuilder {
         if !word_highlight && !line_highlight {
             // Inactive or plain line: uniform text. A line that just stopped
             // being active blends from the highlight colour back to the
-            // resting colour over 500ms.
+            // resting colour over 400 ms.
             let base_alpha = if spec.active {
                 0.9
             } else {
@@ -1503,10 +1663,16 @@ impl SceneBuilder {
                     .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
             }
         } else if line_highlight {
-            // Line-synced lyrics: Better Lyrics reveals the line word by word
-            // (one word every 50ms), each word fading in over 330ms with a
-            // halo, a short wobble and the letter lift wave.
-            let spans = text_word_spans(spec.text);
+            // Line-synced lyrics: the line runs from line_start to line_end.
+            // Each word gets an estimated window from its syllable weight,
+            // then sweeps with the Apple Music feathered edge, floats up and,
+            // when held long enough, gets the per-letter emphasis.
+            let raw_spans = text_word_spans(spec.text);
+            let spans = if raw_spans.is_empty() {
+                vec![(0, spec.text.len())]
+            } else {
+                raw_spans
+            };
             let spans3: Vec<(usize, usize, usize)> = spans
                 .iter()
                 .enumerate()
@@ -1517,7 +1683,30 @@ impl SceneBuilder {
                 .iter()
                 .map(|g| find_span(&spans3, g.start))
                 .collect();
+            let weights: Vec<f32> = spans
+                .iter()
+                .map(|(s, e)| anim::syllable_weight(&spec.text[*s..*e]))
+                .collect();
+            let windows = anim::apple_line_word_windows(
+                &weights,
+                spec.line_start as f32,
+                spec.line_end as f32,
+            );
+            let word_emph: Vec<Option<anim::AppleEmphasis>> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, (s, e))| {
+                    let (ws, we) = windows
+                        .get(i)
+                        .copied()
+                        .unwrap_or((spec.line_start as f32, spec.line_end as f32));
+                    anim::apple_emphasis_for(&spec.text[*s..*e], ws, we, i + 1 == spans.len())
+                })
+                .collect();
             let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
+            let mut word_letter_count: HashMap<usize, usize> = HashMap::new();
+            let mut word_letter_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+            let mut glyph_letter_word: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
             for (i, raw) in shaped.glyphs.iter().enumerate() {
                 let Some(e) = entries[i] else { continue };
                 let Some(widx) = glyph_word[i] else { continue };
@@ -1528,10 +1717,16 @@ impl SceneBuilder {
                     .or_insert((f32::MAX, f32::MIN));
                 ent.0 = ent.0.min(x0);
                 ent.1 = ent.1.max(x1);
+                let lkey = (widx, raw.run, raw.start);
+                let count = word_letter_count.entry(widx).or_insert(0);
+                glyph_letter_word[i] = Some(*word_letter_map.entry(lkey).or_insert_with(|| {
+                    let idx = *count;
+                    *count += 1;
+                    idx
+                }));
             }
-            let a_unsung = ctx.col(spec.unsung, 0.8 * alpha_mul);
+            let a_unsung = ctx.col(spec.unsung, anim::APPLE_ACTIVE_UNSUNG_ALPHA * alpha_mul);
             let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
-            let line_start = spec.line_start as f32;
             for (i, raw) in shaped.glyphs.iter().enumerate() {
                 let Some(e) = entries[i] else { continue };
                 let gx = (raw.x + e.left) as f32;
@@ -1551,52 +1746,60 @@ impl SceneBuilder {
                         .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
                     continue;
                 };
-                let wstart = line_start + widx as f32 * anim::LINE_SYNCED_WORD_DELAY_MS;
-                let (dx_em, sx) = anim::wobble(t, wstart);
-                let (lift_em, _) = anim::letter_wave(t, wstart, anim::LETTER_WAVE_MS, false);
+                let (ws, we) = windows
+                    .get(widx)
+                    .copied()
+                    .unwrap_or((spec.line_start as f32, spec.line_end as f32));
                 let (wx0, wx1) = word_ext
                     .get(&(raw.run, widx))
                     .copied()
                     .unwrap_or((gx, gx + gw));
-                let tr = Transform {
-                    x_scale: sx,
-                    y_scale: 1.0,
-                    pivot_x: (wx0 + wx1) * 0.5,
-                    pivot_y: gy + gh,
-                    dx: dx_em * spec.font_px,
-                    lift_y: -lift_em * spec.font_px,
-                };
-                let filled = anim::fade_in(t, wstart);
-                let color = mix_rgba(a_unsung, b_sung, filled);
-                let paint = Paint {
-                    a: color,
-                    b: color,
-                    sweep: [0.0, 0.0],
-                    use_sweep: false,
-                    blur: 0.0,
+                let (paint, sweep) = apple_paint(t, ws, we, wx0, wx1, feather_px, a_unsung, b_sung);
+                let letter_idx = glyph_letter_word[i].unwrap_or(0);
+                let letter_count = word_letter_count.get(&widx).copied().unwrap_or(1);
+                let mut emphasis_state = None;
+                let tr = if let Some(ep) = word_emph.get(widx).copied().flatten() {
+                    let cstart = anim::apple_emphasis_char_start(
+                        ws,
+                        ep.duration_ms,
+                        letter_idx,
+                        letter_count,
+                    );
+                    let state = anim::apple_emphasis_char(
+                        t,
+                        cstart,
+                        letter_idx,
+                        letter_count,
+                        ep,
+                        spec.is_bg,
+                    );
+                    emphasis_state = Some(state);
+                    apple_char_transform(gx, gy, gw, gh, spec.font_px, state)
+                } else {
+                    let lift = anim::apple_word_float(t, ws, we);
+                    apple_float_transform(gx, gy, gw, gh, spec.font_px, lift)
                 };
                 push_outline(&mut sets, raw, &e, tr, outline_paint);
-                if spec.draw_glow && !spec.is_bg && filled > 0.01 {
-                    let gop = anim::glow_opacity(t, wstart, wstart);
-                    if gop > 0.015 {
-                        let sigma = spec.font_px * anim::GLOW_RADIUS_EM * 0.5;
-                        if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma) {
-                            let gp = Paint {
-                                a: ctx.col(spec.sung, gop * filled * alpha_mul),
-                                b: ctx.col(spec.sung, gop * filled * alpha_mul),
-                                sweep: [0.0, 0.0],
-                                use_sweep: false,
-                                blur: 0.0,
-                            };
-                            sets.glows.push(quad(raw, &ge, gp, tr, (0.0, 0.0)));
-                        }
-                    }
-                }
+                let progress = anim::apple_sweep_progress(t, ws, we);
+                self.push_apple_glow(
+                    &mut sets,
+                    ctx,
+                    spec,
+                    raw,
+                    tr,
+                    gx,
+                    gw,
+                    progress,
+                    sweep,
+                    emphasis_state,
+                    alpha_mul,
+                );
                 sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
             }
         } else {
-            // Word / syllable level (rich sync): per-part sweep, halo, wobble
-            // and staggered letter wave as in Better Lyrics.
+            // Word / syllable level (rich sync): each timed part sweeps with
+            // the Apple Music feathered edge; whole words float up and held
+            // words get the per-letter emphasis.
             let spans = word_spans(spec.words);
             let spans3: Vec<(usize, usize, usize)> = spans
                 .iter()
@@ -1616,6 +1819,27 @@ impl SceneBuilder {
                         .collect()
                 })
                 .collect();
+            // Whole-word timing for the float and the emphasis: union of parts.
+            let word_timing: Vec<(f32, f32, Option<anim::AppleEmphasis>)> = spec
+                .words
+                .iter()
+                .enumerate()
+                .map(|(widx, w)| {
+                    let mut ws = w.start_ms;
+                    let mut we = w.end_ms.max(w.start_ms + 1);
+                    if let Some(parts) = part_spans_all.get(widx) {
+                        for (_, _, (b, e2)) in parts {
+                            ws = ws.min(*b);
+                            we = we.max(*e2);
+                        }
+                    }
+                    let wsf = ws as f32;
+                    let wef = we.max(ws + 1) as f32;
+                    let emph =
+                        anim::apple_emphasis_for(&w.text, wsf, wef, widx + 1 == spec.words.len());
+                    (wsf, wef, emph)
+                })
+                .collect();
             let glyph_word: Vec<Option<usize>> = shaped
                 .glyphs
                 .iter()
@@ -1626,10 +1850,10 @@ impl SceneBuilder {
                 .collect();
             let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
             let mut part_ext: HashMap<(usize, usize, usize), (f32, f32)> = HashMap::new();
-            let mut part_letter_count: HashMap<(usize, usize), usize> = HashMap::new();
-            let mut letter_map: HashMap<(usize, usize, usize, usize), usize> = HashMap::new();
-            let mut glyph_letter: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
+            let mut word_letter_count: HashMap<usize, usize> = HashMap::new();
+            let mut word_letter_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
             let mut glyph_part: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
+            let mut glyph_letter_word: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
             for (i, raw) in shaped.glyphs.iter().enumerate() {
                 let Some(e) = entries[i] else { continue };
                 let Some(widx) = glyph_word[i] else { continue };
@@ -1649,16 +1873,15 @@ impl SceneBuilder {
                     .or_insert((f32::MAX, f32::MIN));
                 ent.0 = ent.0.min(x0);
                 ent.1 = ent.1.max(x1);
-                let lkey = (widx, pidx, raw.run, raw.start);
-                let count = part_letter_count.entry((widx, pidx)).or_insert(0);
-                let lidx = *letter_map.entry(lkey).or_insert_with(|| {
-                    let idx = *count;
-                    *count += 1;
+                let wkey = (widx, raw.run, raw.start);
+                let wcount = word_letter_count.entry(widx).or_insert(0);
+                glyph_letter_word[i] = Some(*word_letter_map.entry(wkey).or_insert_with(|| {
+                    let idx = *wcount;
+                    *wcount += 1;
                     idx
-                });
-                glyph_letter[i] = Some(lidx);
+                }));
             }
-            let a_unsung = ctx.col(spec.unsung, 0.8 * alpha_mul);
+            let a_unsung = ctx.col(spec.unsung, anim::APPLE_ACTIVE_UNSUNG_ALPHA * alpha_mul);
             let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
             for (i, raw) in shaped.glyphs.iter().enumerate() {
                 let Some(e) = entries[i] else { continue };
@@ -1666,9 +1889,7 @@ impl SceneBuilder {
                 let gy = (raw.y - e.top) as f32;
                 let gw = e.w as f32;
                 let gh = e.h as f32;
-                let (Some(widx), Some(pidx), Some(lidx)) =
-                    (glyph_word[i], glyph_part[i], glyph_letter[i])
-                else {
+                let (Some(widx), Some(pidx)) = (glyph_word[i], glyph_part[i]) else {
                     let paint = Paint {
                         a: a_unsung,
                         b: a_unsung,
@@ -1682,110 +1903,58 @@ impl SceneBuilder {
                     continue;
                 };
                 let w = &spec.words[widx];
-                let wstart = w.start_ms;
-                let wend = w.end_ms.max(wstart + 1);
                 let (pstart, pend) = part_spans_all[widx]
                     .get(pidx)
                     .map(|(_, _, (b, e2))| (*b, *e2))
-                    .unwrap_or((wstart, wend));
+                    .unwrap_or((w.start_ms, w.end_ms));
                 let pstart_f = pstart as f32;
                 let pend_f = pend as f32;
-                let p_dur = (pend_f - pstart_f).max(0.0);
-                let zero_dur = p_dur <= 0.0;
                 let (ax0, ax1) = part_ext
                     .get(&(raw.run, widx, pidx))
                     .copied()
                     .unwrap_or((gx, gx + gw));
-                let (wx0, wx1) = word_ext
-                    .get(&(raw.run, widx))
-                    .copied()
-                    .unwrap_or((gx, gx + gw));
-                let state = anim::part_state(t_ms, pstart, pend);
-                let (filled, sweep) = if zero_dur {
-                    (anim::fade_in(t, pstart_f), None)
+                let (paint, sweep) =
+                    apple_paint(t, pstart_f, pend_f, ax0, ax1, feather_px, a_unsung, b_sung);
+                let (wstart_f, wend_f, emph) = word_timing[widx];
+                let letter_idx = glyph_letter_word[i].unwrap_or(0);
+                let letter_count = word_letter_count.get(&widx).copied().unwrap_or(1);
+                let mut emphasis_state = None;
+                let tr = if let Some(ep) = emph {
+                    let cstart = anim::apple_emphasis_char_start(
+                        wstart_f,
+                        ep.duration_ms,
+                        letter_idx,
+                        letter_count,
+                    );
+                    let state = anim::apple_emphasis_char(
+                        t,
+                        cstart,
+                        letter_idx,
+                        letter_count,
+                        ep,
+                        spec.is_bg,
+                    );
+                    emphasis_state = Some(state);
+                    apple_char_transform(gx, gy, gw, gh, spec.font_px, state)
                 } else {
-                    match state {
-                        PartState::Past => {
-                            // The sweep lasts 1.6× the part duration: it keeps
-                            // finishing the last letters after the part ended.
-                            let edges = anim::sweep_edges(t, pstart_f, pend_f);
-                            if edges.0 < 1.0 {
-                                let b0 = ax0 + edges.0 * (ax1 - ax0);
-                                let b1 = ax0 + edges.1 * (ax1 - ax0);
-                                (1.0, Some((b0, b1)))
-                            } else {
-                                (1.0, None)
-                            }
-                        }
-                        PartState::Upcoming => (0.0, None),
-                        PartState::Active => {
-                            let edges = anim::sweep_edges(t, pstart_f, pend_f);
-                            let b0 = ax0 + edges.0 * (ax1 - ax0);
-                            let b1 = ax0 + edges.1 * (ax1 - ax0);
-                            (0.0, Some((b0, b1)))
-                        }
-                    }
-                };
-                let paint = match sweep {
-                    Some((b0, b1)) => Paint {
-                        a: a_unsung,
-                        b: b_sung,
-                        sweep: [b0, b1],
-                        use_sweep: true,
-                        blur: 0.0,
-                    },
-                    None => {
-                        let color = mix_rgba(a_unsung, b_sung, filled);
-                        Paint {
-                            a: color,
-                            b: color,
-                            sweep: [0.0, 0.0],
-                            use_sweep: false,
-                            blur: 0.0,
-                        }
-                    }
-                };
-                let (dx_em, sx) = anim::wobble(t, pstart_f);
-                let letter_count = part_letter_count.get(&(widx, pidx)).copied().unwrap_or(1);
-                let long_note = p_dur > anim::LONG_NOTE_MS;
-                let (wave_start, wave_dur) =
-                    anim::letter_wave_timing(pstart_f, p_dur, lidx, letter_count, zero_dur);
-                let (lift_em, swell) = anim::letter_wave(t, wave_start, wave_dur, long_note);
-                let tr = Transform {
-                    x_scale: sx,
-                    y_scale: swell,
-                    pivot_x: (wx0 + wx1) * 0.5,
-                    pivot_y: gy + gh,
-                    dx: dx_em * spec.font_px,
-                    lift_y: -lift_em * spec.font_px,
+                    let lift = anim::apple_word_float(t, wstart_f, wend_f);
+                    apple_float_transform(gx, gy, gw, gh, spec.font_px, lift)
                 };
                 push_outline(&mut sets, raw, &e, tr, outline_paint);
-                if spec.draw_glow && !spec.is_bg {
-                    let gop = anim::glow_opacity(t, pstart_f, pend_f);
-                    if gop > 0.015 {
-                        let coverage = match sweep {
-                            Some((b0, b1)) => {
-                                let cx = gx + gw * 0.5;
-                                let span = (b1 - b0).max(1.0);
-                                ((cx - b0) / span).clamp(0.0, 1.0)
-                            }
-                            None => filled,
-                        };
-                        if coverage > 0.01 {
-                            let sigma = spec.font_px * anim::GLOW_RADIUS_EM * 0.5;
-                            if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma) {
-                                let gp = Paint {
-                                    a: ctx.col(spec.sung, gop * coverage * alpha_mul),
-                                    b: ctx.col(spec.sung, gop * coverage * alpha_mul),
-                                    sweep: [0.0, 0.0],
-                                    use_sweep: false,
-                                    blur: 0.0,
-                                };
-                                sets.glows.push(quad(raw, &ge, gp, tr, (0.0, 0.0)));
-                            }
-                        }
-                    }
-                }
+                let progress = anim::apple_sweep_progress(t, pstart_f, pend_f);
+                self.push_apple_glow(
+                    &mut sets,
+                    ctx,
+                    spec,
+                    raw,
+                    tr,
+                    gx,
+                    gw,
+                    progress,
+                    sweep,
+                    emphasis_state,
+                    alpha_mul,
+                );
                 sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
             }
         }
@@ -2015,6 +2184,7 @@ impl SceneBuilder {
             text: &line.text,
             words: &line.words,
             line_start: line.start_ms,
+            line_end: line.end_ms,
             x: area.x,
             y,
             max_w: area.w,
@@ -2111,7 +2281,7 @@ impl SceneBuilder {
         text: &'a str,
         words: &'a [LyricWord],
         line_start: u64,
-        _line_end: u64,
+        line_end: u64,
         x: f32,
         y: f32,
         max_w: f32,
@@ -2131,6 +2301,7 @@ impl SceneBuilder {
             text,
             words,
             line_start,
+            line_end,
             x,
             y,
             max_w,
@@ -2320,30 +2491,22 @@ impl SceneBuilder {
         }
         let t = t_ms as f32;
         let fp = doc_fingerprint(doc, rows.len());
+        let mut first_frame = false;
         if !self.scroll.initialized || self.scroll.fingerprint != fp {
             self.scroll = ScrollState {
                 fingerprint: fp,
                 active: None,
-                prev: None,
-                anim_start: t,
+                pos: 0.0,
+                vel: 0.0,
                 last_ms: t,
                 initialized: true,
+                ..ScrollState::default()
             };
+            first_frame = true;
         }
-        if active_row != self.scroll.active {
-            let smooth = match (self.scroll.active, active_row) {
-                (Some(p), Some(a)) => {
-                    t >= self.scroll.last_ms - 30.0
-                        && (t - self.scroll.last_ms) < 900.0
-                        && (a as i32 - p as i32).abs() <= 3
-                }
-                _ => false,
-            };
-            self.scroll.prev = if smooth { self.scroll.active } else { None };
-            self.scroll.active = active_row;
-            self.scroll.anim_start = t;
-        }
-        self.scroll.last_ms = t;
+        let prev_active = self.scroll.active;
+        let prev_pos = self.scroll.pos;
+        let prev_t = self.scroll.last_ms;
         let active_lyric = active_row
             .and_then(|i| rows.get(i))
             .filter(|r| r.kind == RowKind::Lyric)
@@ -2351,57 +2514,103 @@ impl SceneBuilder {
         self.note_active_line(fp, active_lyric, t);
 
         let center = active_row.unwrap_or(0).min(rows.len() - 1);
-        let gap = font_px * 0.42;
-        let window = 4usize;
+        let window = 5usize;
         let to_tops = self.rel_tops(ctx, doc, rows, font_px, area.w, center, window);
-        let prev_tops = self
-            .scroll
-            .prev
-            .map(|p| self.rel_tops(ctx, doc, rows, font_px, area.w, p, window));
         let center_h = self.row_height(ctx, doc, &rows[center], font_px, area.w);
-        let unit = (center_h + gap).max(1.0);
         let active_top = area.y + area.h * target_frac - center_h * 0.5;
 
-        let prev = self.scroll.prev;
+        // Apple Music scroll: a damped spring carries the whole list so the
+        // active row glides to `target_frac`. A nearby line change keeps the
+        // current position and velocity; a seek or a distant jump snaps.
+        let mut snap = first_frame;
+        let active_changed = active_row != prev_active;
+        if active_changed {
+            let nearby = match (prev_active, active_row) {
+                (Some(p), Some(a)) => {
+                    (a as i32 - p as i32).abs() <= 3 && t >= prev_t - 30.0 && (t - prev_t) < 900.0
+                }
+                _ => false,
+            };
+            if nearby && !first_frame && prev_t > 0.0 {
+                if let Some(p) = prev_active {
+                    let old_tops = self.rel_tops(ctx, doc, rows, font_px, area.w, p, window);
+                    if let Some((_, rel)) = old_tops.iter().find(|(j, _)| *j == center) {
+                        // Keep the new center row where it already is on screen.
+                        self.scroll.pos = prev_pos + *rel;
+                    } else {
+                        snap = true;
+                    }
+                } else {
+                    snap = true;
+                }
+            } else {
+                snap = true;
+            }
+            self.scroll.active = active_row;
+        }
+        if snap {
+            self.scroll.pos = active_top;
+            self.scroll.vel = 0.0;
+        } else {
+            let interlude = active_row
+                .map(|i| rows[i].kind == RowKind::Gap)
+                .unwrap_or(false);
+            let is_end = active_row.map(|i| i + 1 >= rows.len()).unwrap_or(false);
+            let interval = active_row.and_then(|i| {
+                if i > 0 {
+                    Some(rows[i].start_ms.saturating_sub(rows[i - 1].start_ms) as f32)
+                } else {
+                    None
+                }
+            });
+            let params = anim::apple_scroll_spring(interlude, interval, is_end);
+            let dt = (t - prev_t).clamp(0.0, 100.0);
+            if dt > 0.0 {
+                anim::spring_step(
+                    &mut self.scroll.pos,
+                    &mut self.scroll.vel,
+                    active_top,
+                    params,
+                    dt,
+                );
+            }
+        }
+        // A tick with no time progress (paused media clock) leaves the spring
+        // where it is; once time resumes it converges to the target.
+        self.scroll.last_ms = t;
+
+        // Focus transition: when the active line changes, the fractional
+        // focus position glides from the old active row to the new one over
+        // 400 ms, so every row's opacity, blur and scale ease to its new
+        // value while the list scrolls. A seek or first frame snaps.
+        let focus_idx = active_row.map(|i| i as f32).unwrap_or(0.0);
+        if snap {
+            self.scroll.focus_pos = focus_idx;
+            self.scroll.focus_from = focus_idx;
+            self.scroll.focus_target = focus_idx;
+            self.scroll.focus_start_ms = t;
+        } else if active_changed {
+            self.scroll.focus_from = self.scroll.focus_pos;
+            self.scroll.focus_target = focus_idx;
+            self.scroll.focus_start_ms = t;
+        }
+        let focus_progress =
+            ((t - self.scroll.focus_start_ms) / anim::APPLE_FOCUS_TRANSITION_MS).clamp(0.0, 1.0);
+        let focus_eased = ctx.focus.easing.eval(focus_progress);
+        self.scroll.focus_pos = self.scroll.focus_from
+            + (self.scroll.focus_target - self.scroll.focus_from) * focus_eased;
+
         let active_now = self.scroll.active;
-        let dir: i32 = match (prev, active_now) {
-            (Some(p), Some(a)) if p < a => 1,
-            (Some(p), Some(a)) if p > a => -1,
-            _ => 0,
-        };
-        // Compute positions of every visible row.
+        let y_center = self.scroll.pos;
         let mut placed: Vec<(usize, f32)> = Vec::with_capacity(to_tops.len());
         for (i, rel) in &to_tops {
-            let y_to = active_top + rel;
-            let mut y = y_to;
-            if let (Some(_p), Some(a)) = (prev, active_now) {
-                let role = if *i == a {
-                    ScrollRole::Active
-                } else if (dir > 0 && *i < a) || (dir < 0 && *i > a) {
-                    ScrollRole::Above
-                } else {
-                    ScrollRole::Below
-                };
-                let dur = anim::scroll_duration_ms(role, (*i as f32 - a as f32).abs());
-                let progress = ((t - self.scroll.anim_start) / dur).clamp(0.0, 1.0);
-                let easing = Easing::SCROLL_EASE;
-                let y_from = prev_tops
-                    .as_ref()
-                    .and_then(|v| v.iter().find(|(j, _)| j == i).map(|(_, r)| active_top + r))
-                    .unwrap_or(y_to);
-                y = y_from + (y_to - y_from) * easing.eval(progress);
-            }
+            let y = y_center + rel;
             let rh = self.row_height(ctx, doc, &rows[*i], font_px, area.w);
             if y + rh < area.y - 4.0 || y > area.y + area.h + 4.0 {
                 continue;
             }
             placed.push((*i, y));
         }
-        let y_center = placed
-            .iter()
-            .find(|(i, _)| *i == center)
-            .map(|(_, y)| *y)
-            .unwrap_or(active_top);
 
         // Inactive rows first, then the active row on top.
         for pass_active in [false, true] {
@@ -2410,18 +2619,10 @@ impl SceneBuilder {
                 if is_active != pass_active {
                     continue;
                 }
-                let look = if is_active {
-                    FocusLook {
-                        opacity: 1.0,
-                        blur_px: 0.0,
-                        scale: 1.0,
-                    }
-                } else {
-                    let dist = (y - y_center) / unit;
-                    let mut l = ctx.focus.look(dist, font_px);
-                    l.opacity = focus_side_adjust(dist < 0.0, dist.abs(), l.opacity);
-                    l
-                };
+                // Signed distance in rows from the animated focus position:
+                // 0 on the active row, fractional while the focus glides.
+                let dist = *i as f32 - self.scroll.focus_pos;
+                let look = ctx.focus.look(dist, font_px);
                 self.draw_row(
                     scene,
                     ctx,
@@ -2538,7 +2739,7 @@ impl SceneBuilder {
             doc,
             &rows,
             base,
-            anim::SCROLL_TARGET,
+            anim::APPLE_SCROLL_TARGET,
             active_row,
             true,
             t,
@@ -2720,6 +2921,7 @@ struct LineSpec<'a> {
     text: &'a str,
     words: &'a [LyricWord],
     line_start: u64,
+    line_end: u64,
     x: f32,
     y: f32,
     max_w: f32,
@@ -2933,5 +3135,49 @@ mod tests {
             .filter(|s| (s.radius - s.w * 0.5).abs() < 0.01 && s.w < 40.0)
             .count();
         assert!(dots >= 3, "expected instrumental dots, got {dots}");
+    }
+
+    #[test]
+    fn apple_animation_sweeps_words_and_line_synced_text() {
+        // Word-level line with a held word ("Hold", 2.3 s -> emphasis) and a
+        // line-synced line (one whole-line word, timings estimated from the
+        // syllable weight). Without a system font no glyph is shaped, so the
+        // glyph assertions only run when a font is available.
+        let mut doc = synced_doc();
+        doc.lines[0].words = vec![word("Hold", 1000, 3300), word("on", 3300, 4200)];
+        doc.lines[0].background = Vec::new();
+        doc.lines[0].bg_text = String::new();
+        doc.lines[1].start_ms = 4600;
+        doc.lines[1].end_ms = 7000;
+        doc.lines[1].words = vec![word("Second line", 4600, 7000)];
+        doc.refresh_derived();
+        doc.sync = SyncLevel::Word;
+        let mut line_doc = doc.clone();
+        line_doc.sync = SyncLevel::Line;
+        line_doc.lines[0].words[0].parts.clear();
+        line_doc.lines[0].words[1].parts.clear();
+        line_doc.lines[1].words[0].parts.clear();
+        for doc in [&doc, &line_doc] {
+            for style in [Style::Karaoke, Style::Scroll, Style::Panel] {
+                let mut req = frame(style);
+                req.lyrics = Some(doc);
+                let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+                let mut saw_glyphs = false;
+                let mut saw_sweep = false;
+                for step in 0..=140u64 {
+                    req.time_ms = 900 + step * 40;
+                    let scene = builder.build(&req, 920, 440).unwrap();
+                    if !scene.glyphs.is_empty() {
+                        saw_glyphs = true;
+                    }
+                    if scene.glyphs.iter().any(|g| g.use_sweep) {
+                        saw_sweep = true;
+                    }
+                }
+                if saw_glyphs {
+                    assert!(saw_sweep, "style {style:?}: Apple Music sweep expected");
+                }
+            }
+        }
     }
 }

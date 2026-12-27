@@ -18,6 +18,8 @@ Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE).
 | --- | --- |
 | ![Style Panneau latéral : pochette, titre, artiste et paroles](docs/assets/panneau-lateral.png) | ![Onglet Mises à jour des réglages](docs/assets/reglages-mises-a-jour.png) |
 
+![Animation style Apple Music : balayage feutré d'un mot, emphase d'un mot tenu, lignes voisines atténuées et floutées](docs/assets/animation-apple-music.png)
+
 Ces images sont des illustrations créées pour le README (maquettes), pas des captures d'écran : le rendu réel dépend de la police, du thème, du lecteur et du morceau. Les paroles, le morceau et l'artiste montrés sont inventés.
 
 ---
@@ -31,11 +33,12 @@ Ces images sont des illustrations créées pour le README (maquettes), pas des c
   - **Karaoké** : 1 à 2 lignes, discret.
   - **Défilement** : 3 à 5 lignes qui défilent avec transitions fluides.
   - **Panneau latéral** : pochette, titre, artiste et paroles.
-- **Animations identiques à Better Lyrics** (thème par défaut et moteur Braccato) :
-  - paroles synchronisées par ligne : les mots s'allument l'un après l'autre (un mot toutes les 50 ms, fondu de 330 ms, halo, brève vibration, vague de lettres) ;
-  - paroles mot à mot ou par syllabe : balayage progressif (départ 10 % avant le mot, durée 1,6 ×, bord doux de 0,1 largeur), halo, vibration et vague de lettres décalée, gonflement de 11 % sur les notes longues ;
-  - dans les styles Défilement et Panneau latéral, la ligne qui vient de finir s'éteint en fondu sur 500 ms ; le défilement utilise la courbe `cubic-bezier(0.86, 0, 0.2, 1)` et les durées de Better Lyrics (ligne active 825 ms, etc.) ;
-  - lignes inactives atténuées ou floutées, points animés pendant les passages instrumentaux, duos alignés de part et d'autre, voix de fond et chœurs plus petits.
+- **Animation style Apple Music** (réimplémentée en Rust d'après les descriptions publiques d'Apple et la recréation open source AMLL) :
+  - balayage progressif par mot avec un bord doux de 0,5 em de la police ; sur la ligne active, les mots pas encore chantés restent à 40 % d'opacité et les mots chantés passent à pleine opacité dans la couleur d'accent (blanc par défaut) ;
+  - chaque mot chanté monte doucement de 0,05 em (`ease-out` sur au moins 1 s) et garde sa hauteur ; un mot tenu (≥ 1 s, 2 à 7 lettres, ou toute longueur en japonais, coréen ou chinois) reçoit l'emphase : chaque lettre s'élève et grossit en cascade (jusqu'à +12 %, légère poussée latérale) avec un halo ; le dernier mot de la ligne est renforcé (× 1,6 pour l'échelle, × 1,5 pour le halo, × 1,2 pour la durée) ;
+  - ligne active à 100 %, lignes voisines de part et d'autre à 60 % d'opacité puis 42, 30, 20, 14 %, flou croissant de 1 à 5 px (mis à l'échelle de la police, plafonné à 6,25 px), échelle 97 % pour les lignes inactives ; à chaque changement de ligne, l'opacité, le flou et l'échelle des lignes glissent vers leur nouvelle valeur en 400 ms et l'ancienne ligne s'éteint en fondu de 400 ms ;
+  - défilement par ressort amorti (masse 0,9, raideur 170 à 220 selon l'intervalle entre les lignes, amortissement 2,2 × √raideur ; ressort lent 90/15 pour les passages instrumentaux et la première ligne ; saut direct sur une recherche ou un grand déplacement ; ligne active alignée à 35 % de la hauteur en Défilement et 40 % en Panneau latéral) ;
+  - paroles synchronisées par ligne (LRC simple) : les instants des mots sont estimés par le nombre de syllabes sur la durée de la ligne, pour obtenir le même balayage ; points animés pendant les passages instrumentaux, duos alignés de part et d'autre, voix de fond et chœurs plus petits.
 - **Sources de paroles modulaires** : Better Lyrics API (clé `X-API-Key` facultative), Unison, LRCLIB. Activation et ordre configurables. Les formats TTML (syllabe, mot, chœurs, duos, ruptures), LRC, LRC enrichi et texte simple sont convertis vers un modèle interne unique. La synchronisation la plus fine n'est retenue que si la durée et l'artiste correspondent ; aucune synchronisation mot à mot n'est inventée pour du texte brut.
 - **Choix manuel** : recherche sur toutes les sources, candidats avec aperçu, sélection, import d'un fichier `.lrc` ou `.ttml`, option « pas de paroles ». Le choix est mémorisé pour le morceau.
 - **Pochette et couleurs** : pochette du lecteur si elle existe, sinon iTunes Search API puis Cover Art Archive. Palette extraite de la pochette avec contraste garanti (WCAG) sur fond clair ou sombre, ou couleurs personnalisées.
@@ -80,17 +83,17 @@ sudo install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop /usr/sha
 
 ### Paquet de release
 
-Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.2.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.3.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0   # déclenche la release
+git tag v0.3.0 && git push origin v0.3.0   # déclenche la release
 ```
 
-Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.2.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
+Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.3.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
 
 ```bash
-tar -xzf overlayrics-v0.2.0-x86_64-linux.tar.gz
-cd overlayrics-v0.2.0-x86_64-linux
+tar -xzf overlayrics-v0.3.0-x86_64-linux.tar.gz
+cd overlayrics-v0.3.0-x86_64-linux
 install -Dm755 overlayrics ~/.local/bin/overlayrics
 install -Dm644 io.github.matheotaku4.Overlayrics.desktop ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
 ```
@@ -337,13 +340,13 @@ crates/
 ```
 
 ```bash
-cargo test --workspace                          # 79 tests cœur + 7 tests application + 7 tests rendu
+cargo test --workspace                          # 81 tests cœur + 7 tests application + 8 tests rendu
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo run -p overlayrics -- --help
 ```
 
-Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exécute le formatage, Clippy et les tests sur `main` et sur chaque pull request. Comme le workflow de release, il n'a pas encore tourné sur GitHub (les mêmes commandes passent localement).
+Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exécute le formatage, Clippy et les tests sur `main` et sur chaque pull request. Il tourne sur GitHub depuis le commit `d4b0f01` (exécutions réussies).
 
 ### État des vérifications
 
@@ -351,9 +354,10 @@ Le développement a été réalisé dans une machine virtuelle **sans compositeu
 
 - compilation de tout le workspace en debug et en release ;
 - `cargo clippy --workspace --all-targets -- -D warnings` sans avertissement et `cargo fmt --all --check` propre ;
-- 79 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration, cache, palette, fournisseurs avec réponses simulées, protocole IPC, courbes et constantes d'animation), 7 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo) et 7 tests dans `overlayrics` (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement) ;
+- 81 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration, cache, palette, fournisseurs avec réponses simulées, protocole IPC, balayage, flottement, emphase, flou, ressorts et constantes d'animation style Apple Music), 8 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo, balayage et emphase style Apple Music) et 7 tests dans `overlayrics` (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement) ;
 - démarrage réel du démon sans Wayland ni D-Bus : socket IPC, `status`, `watch`, `toggle`, `offset`, `style`, `cache`, `diagnostics`, `autostart`, `update --check` et `quit` ont fonctionné, avec des erreurs Wayland, D-Bus, tray et raccourcis journalisées proprement et sans plantage.
-- la chaîne de mise à jour a été exercée en réel : un build de test `0.0.9` a vu la release GitHub `v0.1.0` (« Mise à jour 0.1.0 disponible »), `overlayrics update` a téléchargé l'archive publiée, vérifié `SHA256SUMS`, extrait le binaire et remplacé l'exécutable (le fichier installé répond ensuite `overlayrics 0.1.0`) ; `overlayrics restart` a été vérifié après remplacement de l'exécutable sur disque (le démon relance le nouveau fichier et répond) ; le démon `0.2.0` face à la release `v0.1.0` répond « Overlayrics est à jour ».
+- la chaîne de mise à jour a été exercée en réel : un build de test `0.0.9` a vu la release GitHub `v0.1.0` (« Mise à jour 0.1.0 disponible »), `overlayrics update` a téléchargé l'archive publiée, vérifié `SHA256SUMS`, extrait le binaire et remplacé l'exécutable (le fichier installé répond ensuite `overlayrics 0.1.0`) ; `overlayrics restart` a été vérifié après remplacement de l'exécutable sur disque (le démon relance le nouveau fichier et répond) ; le démon `0.3.0` face à la release `v0.3.0` répond « Overlayrics est à jour (version 0.3.0) » (et `0.2.0` face à `v0.1.0` répondait déjà « Overlayrics est à jour »).
+- les glyphes et leurs animations ont été exercés par un test de rendu avec une police Noto Sans installée dans le dossier utilisateur : pour les paroles synchronisées mot et ligne, les trois styles produisent le balayage feutré ; l'animation à l'écran elle-même n'a pas pu être regardée.
 - le rendu de l'interface (overlay Wayland, fenêtre de réglages et onglet **Mises à jour**, animation à l'écran) n'a pas pu être vu dans cette machine : il reste à valider sur la session KDE.
 
 Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur une session KDE Plasma 6 réelle :
@@ -368,8 +372,10 @@ Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur un
 ## Crédits et licence
 
 - **Auteur** : Matheotaku4 (`matheobeucler1@gmail.com`).
-- **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0) : référence pour la logique des animations (remplissage progressif, mot actif, halo, notes longues, transitions, lignes inactives, chœurs, duos). Les effets sont réimplémentés nativement en Rust dans ce projet ; aucun code de l'extension n'est embarqué. Overlayrics est publié sous GPL-3.0 pour respecter cette filiation.
-- **Braccato** (MIT) : moteur de rendu et animations de mots (`wordAnimations.ts`, `animationConfig.ts`, `letterPlans.ts`, `lineScrollStyle.ts`, `theme.rs`) consultés comme référence pour les courbes, les durées et les thèmes de pulsation. Les constantes reproduites sont listées dans `crates/core/src/anim.rs`.
+- **Apple Music** : référence visuelle de l'animation des paroles (mot à mot, ligne active mise en avant, lignes suivantes atténuées, défilement fluide). Le guide TTML d'Apple, le brevet US 11,675,563 et la présentation d'Apple Music Sing décrivent le comportement ; Apple ne publie pas les constantes de mouvement.
+- **AMLL** (applemusic-like-lyrics, https://github.com/amll-dev/applemusic-like-lyrics, AGPL-3.0) : recréation open source de l'animation Apple Music consultée comme référence pour les valeurs (bord doux du balayage 0,5 em, mot non chanté à 40 %, flottement 0,05 em, emphase par lettre, ressorts de défilement et de taille de ligne). Les formules sont réimplémentées en Rust dans `crates/core/src/anim.rs` ; aucun code n'est repris.
+- **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0) : fournisseur de paroles (API) et première référence d'animation (version 0.2.0) ; le modèle de paroles, les formats TTML/LRC et les crédits Unison suivent son écosystème. Overlayrics est publié sous GPL-3.0 pour respecter cette filiation.
+- **Braccato** (MIT) : premier moteur d'animation consulté pour la version 0.2.0.
 - **Better Lyrics API** et **Unison** (base communautaire Better Lyrics) : fournisseurs de paroles ; les crédits Unison sont affichés dans l'overlay.
 - **LRCLIB** (https://lrclib.net) : fournisseur de paroles sans clé.
 - **iTunes Search API** et **Cover Art Archive** : recherche de pochette lorsque le lecteur n'en fournit pas.
