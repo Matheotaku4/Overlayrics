@@ -1,10 +1,24 @@
 # Overlayrics
 
+![Bannière Overlayrics](docs/assets/banner.png)
+
 Paroles synchronisées en surimpression pour **KDE Plasma 6 (Wayland)**. Overlayrics affiche les paroles animées du morceau en cours par-dessus toutes les fenêtres, y compris un jeu en plein écran, sans voler le focus clavier, sans intercepter les clics et sans injecter quoi que ce soit dans le jeu.
 
 Application **100 % Rust native** : pas d'Electron, pas de Tauri, pas de webview. Le rendu passe par `wgpu` et `cosmic-text`, la surface par `wlr-layer-shell`, les médias par D-Bus (`zbus`), le tray par StatusNotifierItem (`ksni`) et les réglages par `egui`/`eframe` dans un processus séparé.
 
 Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE).
+
+---
+
+## Aperçus
+
+![Style Défilement : paroles en surimpression au bas d'un bureau KDE Plasma 6](docs/assets/overlay-defilement.png)
+
+| Panneau latéral | Réglages — onglet Mises à jour |
+| --- | --- |
+| ![Style Panneau latéral : pochette, titre, artiste et paroles](docs/assets/panneau-lateral.png) | ![Onglet Mises à jour des réglages](docs/assets/reglages-mises-a-jour.png) |
+
+Ces images sont des illustrations créées pour le README (maquettes), pas des captures d'écran : le rendu réel dépend de la police, du thème, du lecteur et du morceau. Les paroles, le morceau et l'artiste montrés sont inventés.
 
 ---
 
