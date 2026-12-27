@@ -28,6 +28,7 @@ futures-util.workspace = true
 zbus.workspace = true
 smithay-client-toolkit.workspace = true
 wayland-client.workspace = true
+wayland-protocols.workspace = true
 calloop.workspace = true
 memmap2.workspace = true
 ksni.workspace = true

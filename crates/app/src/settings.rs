@@ -185,6 +185,8 @@ struct SettingsApp {
     tab: Tab,
     search_query: String,
     import_path: String,
+    /// Draft text of shortcut trigger fields, applied on focus loss.
+    trigger_drafts: std::collections::HashMap<String, String>,
 }
 
 impl SettingsApp {
@@ -205,6 +207,7 @@ impl SettingsApp {
             tab,
             search_query: String::new(),
             import_path: String::new(),
+            trigger_drafts: std::collections::HashMap::new(),
         }
     }
 
@@ -238,6 +241,7 @@ impl SettingsApp {
                 // Configuration changed outside the window (edit mode, CLI, file).
                 self.config = self.snapshot.config.clone();
                 self.applied = self.config.clone();
+                self.trigger_drafts.clear();
             }
         }
     }
@@ -895,16 +899,31 @@ impl SettingsApp {
             "Activer les raccourcis globaux",
         );
         ui.label(RichText::new("Format des raccourcis : spécification XDG, ex. LOGO+SHIFT+F9 (LOGO = touche Super). KDE peut demander une confirmation lors de la première liaison ; les raccourcis restent modifiables dans les réglages système KDE.").weak());
+        ui.label(RichText::new("Modifie un déclencheur puis appuie sur Entrée (ou clique ailleurs) : la nouvelle combinaison est liée une seule fois.").weak());
         ui.add_space(6.0);
         for id in SHORTCUT_IDS {
             ui.horizontal(|ui| {
                 ui.label(format!("{} :", ShortcutsConfig::description(id)));
-                let mut trigger = self.config.shortcuts.trigger(id).to_string();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut trigger).desired_width(180.0))
-                    .changed()
-                {
-                    self.config.shortcuts.set_trigger(id, trigger.trim());
+                let mut trigger = self
+                    .trigger_drafts
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| self.config.shortcuts.trigger(id).to_string());
+                let response =
+                    ui.add(egui::TextEdit::singleline(&mut trigger).desired_width(180.0));
+                if response.changed() {
+                    self.trigger_drafts.insert(id.to_string(), trigger.clone());
+                }
+                if response.lost_focus() {
+                    // Apply once the field is left, so a rebind is requested
+                    // once per edit instead of once per typed character.
+                    let new_trigger = self
+                        .trigger_drafts
+                        .remove(id)
+                        .unwrap_or_else(|| self.config.shortcuts.trigger(id).to_string());
+                    if new_trigger.trim() != self.config.shortcuts.trigger(id) {
+                        self.config.shortcuts.set_trigger(id, new_trigger.trim());
+                    }
                 }
                 if let Some(status) = self.snapshot.shortcuts.iter().find(|s| s.id == id) {
                     if status.bound {

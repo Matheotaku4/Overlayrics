@@ -262,6 +262,10 @@ next_lyrics = "LOGO+SHIFT+F8"
 
 ---
 
+## Tester sur une vraie session KDE Plasma 6
+
+Le guide pas à pas (commandes et observations attendues pour l'overlay, les clics traversants, le mode édition, le tray, les raccourcis et les réglages) est dans [`docs/TEST_KDE.md`](docs/TEST_KDE.md).
+
 ## Dépannage
 
 - `overlayrics --debug run` : journaux détaillés (`tracing`) sur la sortie d'erreur.

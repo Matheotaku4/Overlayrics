@@ -85,17 +85,28 @@ impl ksni::Tray for OverlayTray {
     }
 }
 
-/// Register the tray icon; stays silent when no StatusNotifierWatcher exists.
+/// Register the tray icon. If the StatusNotifierWatcher is not ready yet
+/// (for example when Overlayrics starts before the Plasma panel), retry every
+/// few seconds instead of giving up for the whole session.
 pub async fn run(tx: calloop::channel::Sender<AppEvent>) {
-    let tray = OverlayTray { tx };
-    match tray.spawn().await {
-        Ok(handle) => {
-            tracing::info!("icône de la zone de notification enregistrée");
-            let _handle = handle;
-            std::future::pending::<()>().await;
-        }
-        Err(e) => {
-            tracing::warn!("zone de notification indisponible : {e}");
+    let mut warned = false;
+    loop {
+        let tray = OverlayTray { tx: tx.clone() };
+        match tray.spawn().await {
+            Ok(handle) => {
+                tracing::info!("icône de la zone de notification enregistrée");
+                let _handle = handle;
+                std::future::pending::<()>().await;
+            }
+            Err(e) => {
+                if !warned {
+                    warned = true;
+                    tracing::warn!(
+                        "zone de notification indisponible : {e} (nouvel essai dans 5 s)"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
         }
     }
 }
