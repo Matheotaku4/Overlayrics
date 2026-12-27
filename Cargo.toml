@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/render", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+authors = ["Overlayrics contributors"]
+repository = "https://github.com/Matheotaku4/Overlayrics"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal"] }
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "http2", "charset"] }
+zbus = { version = "6", features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+wgpu = { version = "31", default-features = false, features = ["vulkan", "gles", "wgsl", "std"] }
+pollster = "1"
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+wayland-client = "0.31"
+calloop = "0.14"
+memmap2 = "0.9"
+ksni = { version = "0.4", features = ["tokio"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = "0.38"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+roxmltree = "0.21"
+libc = "0.2"
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 8
+strip = true
+panic = "abort"

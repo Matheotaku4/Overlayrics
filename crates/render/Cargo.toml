@@ -1,0 +1,19 @@
+[package]
+name = "overlayrics-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Moteur de rendu GPU (wgpu + cosmic-text) des paroles animées pour Overlayrics"
+
+[dependencies]
+overlayrics-core = { path = "../core" }
+anyhow.workspace = true
+tracing.workspace = true
+cosmic-text.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+image.workspace = true
+bytemuck = { version = "1", features = ["derive"] }

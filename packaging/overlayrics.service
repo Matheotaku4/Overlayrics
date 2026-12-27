@@ -1,0 +1,15 @@
+[Unit]
+Description=Overlayrics - paroles synchronisees en surimpression (KDE Plasma 6 / Wayland)
+Documentation=https://github.com/Matheotaku4/Overlayrics
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/overlayrics run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

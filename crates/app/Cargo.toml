@@ -1,0 +1,41 @@
+[package]
+name = "overlayrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Overlay de paroles synchronisées pour KDE Plasma Wayland"
+default-run = "overlayrics"
+
+[[bin]]
+name = "overlayrics"
+path = "src/main.rs"
+
+[dependencies]
+overlayrics-core = { path = "../core" }
+overlayrics-render = { path = "../render" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+zbus.workspace = true
+smithay-client-toolkit.workspace = true
+wayland-client.workspace = true
+calloop.workspace = true
+memmap2.workspace = true
+ksni.workspace = true
+ashpd.workspace = true
+eframe.workspace = true
+egui.workspace = true
+clap.workspace = true
+dirs.workspace = true
+image.workspace = true
+libc.workspace = true
+pollster.workspace = true

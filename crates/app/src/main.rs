@@ -1,0 +1,647 @@
+//! Overlayrics: paroles synchronisées en surimpression pour KDE Plasma 6
+//! (Wayland). Ce binaire contient le démon (`run`), le client CLI et la
+//! fenêtre de réglages (`settings`, lancée dans un processus séparé).
+
+mod daemon;
+mod ipc;
+mod media;
+mod overlay;
+mod settings;
+mod shortcuts;
+mod tray;
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use calloop::EventLoop;
+use clap::{Parser, Subcommand};
+use overlayrics_core::config::{Config, ShortcutsConfig};
+use overlayrics_core::paths::Paths;
+use overlayrics_core::protocol::{socket_path, Command, Reply, Request, StateSnapshot};
+use tracing_subscriber::EnvFilter;
+
+use crate::daemon::{summary_line, AppEvent, Daemon};
+use crate::ipc::Subscribers;
+use crate::overlay::OverlayState;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "overlayrics",
+    version,
+    about = "Paroles synchronisées en surimpression sur KDE Plasma 6 (Wayland)",
+    long_about = "Overlayrics affiche les paroles synchronisées du morceau en cours dans un calque Wayland transparent, sans voler le focus clavier et sans injection dans le jeu."
+)]
+struct Cli {
+    /// Journalisation détaillée (débogage)
+    #[arg(long, global = true)]
+    debug: bool,
+    /// Sortie JSON brute
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Lance le démon : overlay, zone de notification, raccourcis globaux et IPC
+    Run,
+    /// Affiche ou masque l'overlay
+    Toggle,
+    /// Affiche l'overlay
+    Show,
+    /// Masque l'overlay
+    Hide,
+    /// Active ou désactive le mode édition (déplacer, redimensionner, molette = taille)
+    Edit,
+    /// Décale les paroles dans le temps (ex. `+50`, `-100`)
+    Offset {
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+    /// Règle le décalage global en millisecondes
+    #[command(name = "set-offset")]
+    SetOffset {
+        #[arg(allow_hyphen_values = true)]
+        ms: i32,
+    },
+    /// Décale les paroles pour le morceau en cours (ex. `+50`, `-100`)
+    #[command(name = "track-offset")]
+    TrackOffset {
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+    /// Règle le décalage du morceau en cours en millisecondes
+    #[command(name = "set-track-offset")]
+    SetTrackOffset {
+        #[arg(allow_hyphen_values = true)]
+        ms: i32,
+    },
+    /// Annule le décalage du morceau en cours
+    #[command(name = "reset-track-offset")]
+    ResetTrackOffset,
+    /// Change de style : karaoke, scroll, panel ou next
+    Style { value: Option<String> },
+    /// Gestion des paroles : next, search, import, none, clear
+    Lyrics {
+        #[command(subcommand)]
+        action: LyricsAction,
+    },
+    /// Recherche manuelle des paroles (tous les fournisseurs actifs)
+    Search { query: Vec<String> },
+    /// Passe à l'alternative de paroles suivante
+    Next,
+    /// Importe un fichier .lrc ou .ttml pour le morceau en cours
+    Import { path: String },
+    /// Marque le morceau en cours comme « pas de paroles »
+    NoLyrics,
+    /// Oublie le choix manuel du morceau en cours
+    ClearLyrics,
+    /// Affiche l'état courant (lecteur, morceau, paroles, réglages)
+    Status,
+    /// Suit les changements d'état en continu (une ligne par événement)
+    Watch,
+    /// Ouvre la fenêtre de réglages (processus séparé)
+    Settings {
+        /// Onglet initial : general, appearance, colors, sources, shortcuts, cache
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    /// Liste les lecteurs média détectés (MPRIS et Bluetooth)
+    Players,
+    /// Choisit le lecteur média prioritaire (identifiant vide = automatique)
+    #[command(name = "select-player")]
+    SelectPlayer {
+        id: String,
+        /// Revient à la sélection automatique
+        #[arg(long)]
+        auto: bool,
+    },
+    /// Données de diagnostic (JSON)
+    Diagnostics,
+    /// Cache des paroles : `clear` ou `stats`
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+    /// Affiche le chemin du fichier de configuration
+    Config,
+    /// Lancement au démarrage : `on`, `off` ou `status`
+    Autostart { value: Option<String> },
+    /// Arrête le démon
+    Quit,
+    /// Affiche la configuration effective (TOML)
+    ShowConfig,
+}
+
+#[derive(Subcommand, Debug)]
+enum LyricsAction {
+    /// Passe à l'alternative suivante
+    Next,
+    /// Recherche manuelle
+    Search { query: Vec<String> },
+    /// Importe un fichier .lrc ou .ttml
+    Import { path: String },
+    /// Marque le morceau comme sans paroles
+    None,
+    /// Oublie le choix manuel
+    Clear,
+}
+
+#[derive(Subcommand, Debug)]
+enum CacheAction {
+    Clear,
+    Stats,
+}
+
+fn init_tracing(debug: bool) {
+    let default = if debug { "debug" } else { "info" };
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(format!("overlayrics={default},{default}")));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init();
+}
+
+fn parse_signed(input: &str) -> Result<i32> {
+    let s = input.trim();
+    if s.is_empty() {
+        bail!("valeur vide");
+    }
+    let (neg, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let n: i32 = digits
+        .parse()
+        .with_context(|| format!("nombre invalide : {input:?}"))?;
+    if n < 0 {
+        bail!("nombre invalide : {input:?}");
+    }
+    Ok(if neg { -n } else { n })
+}
+
+fn format_mmss(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn print_state_text(state: &StateSnapshot) {
+    println!("{}", summary_line(state));
+    if let Some(t) = &state.track {
+        let dur = state
+            .duration_ms
+            .map(format_mmss)
+            .unwrap_or_else(|| "?".into());
+        println!("  morceau   : {} — {} ({})", t.title, t.artist, dur);
+        println!("  lecteur   : {}", t.player);
+    }
+    match &state.lyrics {
+        Some(l) => {
+            println!(
+                "  paroles   : {} · {} · {} lignes",
+                l.source_label, l.format, l.line_count
+            );
+            if let Some(c) = &l.credit {
+                println!("  crédit    : {}", c.text());
+            }
+        }
+        None => {
+            if state.fetching {
+                println!("  paroles   : recherche en cours…");
+            } else if let Some(e) = &state.lyrics_error {
+                println!("  paroles   : {e}");
+            }
+        }
+    }
+    let active = state.config.general.style.label();
+    println!(
+        "  style     : {active} · overlay {} · édition {}",
+        if state.visible { "visible" } else { "masqué" },
+        if state.edit_mode { "oui" } else { "non" }
+    );
+    println!(
+        "  décalage  : global {} ms · morceau {} ms",
+        state.config.overlay.offset_ms, state.per_track_offset_ms
+    );
+    if let Some(choice) = &state.manual_choice {
+        println!("  choix     : {choice}");
+    }
+    if let Some(gpu) = &state.gpu {
+        println!("  GPU       : {gpu}");
+    }
+    if let Some(err) = &state.overlay_error {
+        println!("  alerte    : {err}");
+    }
+}
+
+fn run_client(command: &Commands, json: bool) -> Result<()> {
+    let cmd = match command {
+        Commands::Run | Commands::Settings { .. } | Commands::Watch | Commands::ShowConfig => {
+            unreachable!()
+        }
+        Commands::Toggle => Command::Toggle,
+        Commands::Show => Command::Show,
+        Commands::Hide => Command::Hide,
+        Commands::Edit => Command::Edit,
+        Commands::Offset { value } => Command::Offset {
+            delta_ms: parse_signed(value)?,
+        },
+        Commands::SetOffset { ms } => Command::SetOffset { ms: *ms },
+        Commands::TrackOffset { value } => Command::TrackOffset {
+            delta_ms: parse_signed(value)?,
+        },
+        Commands::SetTrackOffset { ms } => Command::SetTrackOffset { ms: *ms },
+        Commands::ResetTrackOffset => Command::ResetTrackOffset,
+        Commands::Style { value } => match value.as_deref().unwrap_or("next") {
+            "next" => Command::StyleNext,
+            other => Command::SetStyle {
+                style: other.to_string(),
+            },
+        },
+        Commands::Lyrics { action } => match action {
+            LyricsAction::Next => Command::LyricsNext,
+            LyricsAction::Search { query } => Command::Search {
+                query: query.join(" "),
+            },
+            LyricsAction::Import { path } => Command::Import { path: path.clone() },
+            LyricsAction::None => Command::NoLyrics,
+            LyricsAction::Clear => Command::ClearLyricsOverride,
+        },
+        Commands::Search { query } => Command::Search {
+            query: query.join(" "),
+        },
+        Commands::Next => Command::LyricsNext,
+        Commands::Import { path } => Command::Import { path: path.clone() },
+        Commands::NoLyrics => Command::NoLyrics,
+        Commands::ClearLyrics => Command::ClearLyricsOverride,
+        Commands::Status => Command::Status,
+        Commands::Players => Command::Players,
+        Commands::SelectPlayer { id, auto } => Command::SelectPlayer {
+            id: if *auto { String::new() } else { id.clone() },
+        },
+        Commands::Diagnostics => Command::Diagnostics,
+        Commands::Cache { action } => match action {
+            CacheAction::Clear => Command::ClearCache,
+            CacheAction::Stats => Command::Status,
+        },
+        Commands::Config => Command::Status,
+        Commands::Autostart { value } => match value.as_deref().unwrap_or("status") {
+            "on" | "enable" | "true" => Command::SetAutostart { enabled: true },
+            "off" | "disable" | "false" => Command::SetAutostart { enabled: false },
+            "status" => Command::Status,
+            other => bail!("valeur attendue pour autostart : on, off ou status (reçu {other:?})"),
+        },
+        Commands::Quit => Command::Quit,
+    };
+    let reply = ipc::send(cmd)?;
+    if json {
+        let value = serde_json::json!({ "ok": reply.ok, "data": reply.data, "state": reply.state });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    match command {
+        Commands::Status => {
+            if let Some(state) = reply.state {
+                print_state_text(&state);
+            }
+        }
+        Commands::Config => {
+            let paths = overlayrics_core::paths::Paths::discover();
+            println!("{}", paths.config_file.display());
+        }
+        Commands::Cache {
+            action: CacheAction::Stats,
+        } => {
+            if let Some(state) = &reply.state {
+                println!(
+                    "Cache : {} fichiers de paroles, {} pochettes, {:.1} Mio",
+                    state.cache.lyrics_files,
+                    state.cache.covers,
+                    state.cache.bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        Commands::Autostart { value } => {
+            let mode = value.as_deref().unwrap_or("status");
+            if mode == "status" {
+                if let Some(state) = &reply.state {
+                    println!(
+                        "Lancement au démarrage : {}",
+                        if state.autostart_installed {
+                            "activé"
+                        } else {
+                            "désactivé"
+                        }
+                    );
+                }
+            } else {
+                println!(
+                    "Lancement au démarrage {}",
+                    if mode.starts_with("on") || mode.starts_with("enable") || mode == "true" {
+                        "activé"
+                    } else {
+                        "désactivé"
+                    }
+                );
+            }
+        }
+        Commands::Players => {
+            let players = reply.data.clone().unwrap_or(serde_json::json!([]));
+            if let Some(list) = players.as_array() {
+                if list.is_empty() {
+                    println!("Aucun lecteur média détecté pour le moment.");
+                }
+                for p in list {
+                    let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let bus = p.get("bus").and_then(|v| v.as_str()).unwrap_or("");
+                    let status = p.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let selected = p.get("selected").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let preferred = p
+                        .get("is_preferred")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    println!(
+                        "{}{}{}  {} [{}]  {}  {id}",
+                        if selected { "* " } else { "  " },
+                        name,
+                        if preferred { " (préféré)" } else { "" },
+                        status,
+                        bus,
+                        if selected { "← sélectionné" } else { "" }
+                    );
+                }
+            }
+        }
+        Commands::Diagnostics => {
+            let data = reply.data.clone().unwrap_or(serde_json::json!({}));
+            println!("{}", serde_json::to_string_pretty(&data)?);
+        }
+        Commands::Lyrics { .. }
+        | Commands::Search { .. }
+        | Commands::Next
+        | Commands::Import { .. }
+        | Commands::NoLyrics
+        | Commands::ClearLyrics => {
+            if let Some(data) = &reply.data {
+                if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
+                    let artist = data.get("artist").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("Candidat appliqué : {title} — {artist}");
+                    return Ok(());
+                }
+            }
+            println!("OK");
+        }
+        Commands::Style { .. } => {
+            if let Some(style) = reply
+                .data
+                .as_ref()
+                .and_then(|d| d.get("style"))
+                .and_then(|v| v.as_str())
+            {
+                println!("Style : {style}");
+            } else {
+                println!("OK");
+            }
+        }
+        Commands::Offset { .. } | Commands::SetOffset { .. } => {
+            if let Some(v) = reply
+                .data
+                .as_ref()
+                .and_then(|d| d.get("offset_ms"))
+                .and_then(|v| v.as_i64())
+            {
+                println!("Décalage global : {v:+} ms");
+            } else {
+                println!("OK");
+            }
+        }
+        Commands::TrackOffset { .. }
+        | Commands::SetTrackOffset { .. }
+        | Commands::ResetTrackOffset => {
+            if let Some(v) = reply
+                .data
+                .as_ref()
+                .and_then(|d| d.get("track_offset_ms"))
+                .and_then(|v| v.as_i64())
+            {
+                println!("Décalage du morceau : {v:+} ms");
+            } else {
+                println!("OK");
+            }
+        }
+        Commands::Cache {
+            action: CacheAction::Clear,
+        } => {
+            if let Some(v) = reply
+                .data
+                .as_ref()
+                .and_then(|d| d.get("removed"))
+                .and_then(|v| v.as_u64())
+            {
+                println!("Cache vidé : {v} fichiers supprimés");
+            } else {
+                println!("Cache vidé");
+            }
+        }
+        Commands::Toggle
+        | Commands::Show
+        | Commands::Hide
+        | Commands::Edit
+        | Commands::SelectPlayer { .. }
+        | Commands::Quit => {
+            println!("OK");
+        }
+        _ => println!("OK"),
+    }
+    Ok(())
+}
+
+fn watch(json: bool) -> Result<()> {
+    let path = socket_path();
+    let stream = UnixStream::connect(&path).with_context(|| {
+        format!("impossible de joindre le démon Overlayrics (socket {}). Démarrez-le avec `overlayrics run`.", path.display())
+    })?;
+    let mut writer = stream.try_clone()?;
+    let request = Request {
+        id: Some(1),
+        command: Command::Subscribe,
+    };
+    let mut text = serde_json::to_string(&request)?;
+    text.push('\n');
+    writer.write_all(text.as_bytes())?;
+    writer.flush()?;
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply: Reply = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if let Some(state) = reply.state {
+            if json {
+                println!("{}", serde_json::to_string(&state)?);
+            } else {
+                println!("{}", summary_line(&state));
+            }
+            let _ = std::io::stdout().flush();
+        }
+    }
+    Ok(())
+}
+
+fn run_daemon() -> Result<()> {
+    let paths = Paths::discover();
+    let _ = paths.ensure_dirs();
+    if ipc::is_running() {
+        // A daemon is already running: `run` acts as "show the overlay".
+        match ipc::send(Command::Show) {
+            Ok(_) => {
+                println!("Overlayrics est déjà lancé ; overlay affiché.");
+                return Ok(());
+            }
+            Err(_) => {
+                // Stale socket, continue and rebind it.
+            }
+        }
+    }
+    let subscribers: Subscribers = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = calloop::channel::channel::<AppEvent>();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("overlayrics-async")
+        .build()
+        .context("création du runtime tokio impossible")?;
+    let handle = runtime.handle().clone();
+    let (shortcuts_tx, mut shortcuts_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ShortcutsConfig>();
+    let daemon = Daemon::new(
+        tx.clone(),
+        handle.clone(),
+        subscribers.clone(),
+        shortcuts_tx,
+    );
+    let initial_shortcuts = daemon.cfg.shortcuts.clone();
+    let socket = daemon.paths.socket_file.clone();
+    let mut state = OverlayState::new(daemon, tx.clone());
+    let mut event_loop: EventLoop<'static, OverlayState> =
+        EventLoop::try_new().context("création de la boucle d'événements impossible")?;
+    state.set_loop_handle(event_loop.handle());
+
+    // Wayland, when a session is available; otherwise the daemon stays usable
+    // through IPC and reports the problem in `status` / `diagnostics`.
+    if let Err(e) = state.install_wayland(&mut event_loop) {
+        let msg = format!("initialisation Wayland impossible : {e:#}");
+        tracing::error!("{msg}");
+        state.daemon.overlay_error = Some(msg);
+    }
+
+    // Async services.
+    {
+        let events = tx.clone();
+        let subs = subscribers.clone();
+        let path = socket.clone();
+        handle.spawn(async move {
+            ipc::serve(path, events, subs).await;
+        });
+    }
+    {
+        let t = tx.clone();
+        handle.spawn(async move {
+            media::run(t).await;
+        });
+    }
+    {
+        let t = tx.clone();
+        handle.spawn(async move {
+            tray::run(t).await;
+        });
+    }
+    {
+        let t = tx.clone();
+        handle.spawn(async move {
+            shortcuts::run(t, initial_shortcuts, &mut shortcuts_rx).await;
+        });
+    }
+    // Keep the runtime alive until the process exits.
+    let _runtime_guard = runtime;
+
+    // Calloop sources: IPC/tray/shortcut/media events and the animation timer.
+    {
+        let loop_handle = event_loop.handle();
+        loop_handle
+            .insert_source(rx, |event, _meta, state: &mut OverlayState| {
+                if let calloop::channel::Event::Msg(ev) = event {
+                    state.handle_app_event(ev);
+                }
+            })
+            .map_err(|e| anyhow!("insertion du canal d'événements impossible : {e}"))?;
+    }
+
+    state.initial_sync();
+    tracing::info!("démon Overlayrics prêt (socket {})", socket.display());
+    while !state.exit {
+        if let Err(e) = event_loop.dispatch(Duration::from_millis(200), &mut state) {
+            tracing::error!("boucle d'événements : {e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = std::fs::remove_file(&socket);
+    tracing::info!("arrêt du démon");
+    Ok(())
+}
+
+fn run_settings(tab: Option<String>) -> Result<()> {
+    let tab = settings::Tab::from_str(tab.as_deref());
+    settings::run(tab)
+}
+
+fn main() {
+    let cli = Cli::parse();
+    init_tracing(cli.debug);
+    let code = match run(cli) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Erreur : {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command.as_ref() {
+        None => {
+            // No subcommand: explain and stop.
+            println!(
+                "Overlayrics — paroles synchronisées en surimpression (KDE Plasma 6 / Wayland)."
+            );
+            println!("Commandes utiles :");
+            println!("  overlayrics run            lance le démon (overlay, tray, raccourcis)");
+            println!("  overlayrics settings       ouvre les réglages");
+            println!("  overlayrics toggle         affiche ou masque l'overlay");
+            println!("  overlayrics status         état courant");
+            println!("  overlayrics --help         liste complète des commandes");
+            Ok(())
+        }
+        Some(Commands::Run) => run_daemon(),
+        Some(Commands::Settings { tab }) => run_settings(tab.clone()),
+        Some(Commands::Watch) => watch(cli.json),
+        Some(Commands::ShowConfig) => {
+            let paths = Paths::discover();
+            let cfg = Config::load_or_default(&paths.config_file);
+            print!("{}", toml::to_string_pretty(&cfg)?);
+            Ok(())
+        }
+        Some(cmd) => run_client(cmd, cli.json),
+    }
+}

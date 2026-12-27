@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Overlayrics
+GenericName=Paroles synchronisées
+Comment=Affiche les paroles synchronisées du morceau en cours en surimpression (KDE Plasma 6 / Wayland)
+Exec=sh -c "overlayrics run >/dev/null 2>&1 & sleep 0.5; overlayrics settings"
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=lyrics;paroles;karaoke;overlay;wayland;
+StartupNotify=true
