@@ -670,7 +670,6 @@ impl OverlayState {
 
         let time_ms = self.daemon.lyric_time_ms();
         let mut req = FrameRequest::new(pw, ph, scale, cfg.general.style, self.daemon.palette);
-        req.animation = cfg.overlay.animation;
         req.font_family = cfg.overlay.font_family.clone();
         req.font_size = cfg.overlay.font_size;
         req.line_height = cfg.overlay.line_height;
@@ -841,12 +840,8 @@ impl OverlayState {
                     .handle_fetch_done(generation, key, result, candidates);
                 self.sync_ui();
             }
-            AppEvent::CoverDone {
-                key,
-                image,
-                palette,
-            } => {
-                self.daemon.handle_cover_done(key, image, palette);
+            AppEvent::CoverDone { key, image } => {
+                self.daemon.handle_cover_done(key, image);
                 self.upload_cover();
                 if self.daemon.visible {
                     self.draw();

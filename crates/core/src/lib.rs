@@ -1,5 +1,5 @@
 //! Overlayrics core: data model, lyrics parsers, sync clock, configuration,
-//! palette extraction and lyrics providers.
+//! colours and lyrics providers.
 //!
 //! Everything in this crate is independent from Wayland and the GPU so it can
 //! be unit-tested on any machine.

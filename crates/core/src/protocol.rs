@@ -42,9 +42,9 @@ pub enum Command {
     SetStyle {
         style: String,
     },
-    /// Apply a named appearance preset (`better_lyrics`, `apple_music`,
-    /// `size_small`, `size_normal`, `size_large`, `opacity_normal`,
-    /// `opacity_light`, `opacity_none`, `minimal`).
+    /// Apply a named appearance preset (`better_lyrics`, `size_small`,
+    /// `size_normal`, `size_large`, `opacity_normal`, `opacity_light`,
+    /// `opacity_none`, `minimal`).
     SetPreset {
         preset: String,
     },

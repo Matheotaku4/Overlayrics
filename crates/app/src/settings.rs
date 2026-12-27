@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use egui::{Color32, RichText};
-use overlayrics_core::config::{
-    ColorMode, ColorsConfig, PositionPreset, ShortcutsConfig, Style, SHORTCUT_IDS, SOURCE_IDS,
-};
+use overlayrics_core::config::{PositionPreset, ShortcutsConfig, Style, SHORTCUT_IDS, SOURCE_IDS};
 use overlayrics_core::presets::{Preset, PresetGroup};
 use overlayrics_core::protocol::{socket_path, Command, Reply, Request, StateSnapshot};
 use overlayrics_core::providers::provider_label;
@@ -22,22 +20,21 @@ use crate::update;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
-    General,
     Appearance,
-    Colors,
-    Sources,
+    Overlay,
+    Lyrics,
     Shortcuts,
     Updates,
-    Cache,
+    System,
 }
 
 impl Tab {
     pub fn from_str(s: Option<&str>) -> Self {
         match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("general") | Some("général") | Some("générale") => Tab::General,
-            Some("appearance") | Some("apparence") => Tab::Appearance,
-            Some("colors") | Some("couleurs") => Tab::Colors,
-            Some("sources") | Some("lyrics") | Some("paroles") => Tab::Sources,
+            Some("overlay") | Some("general") | Some("général") | Some("générale") => {
+                Tab::Overlay
+            }
+            Some("lyrics") | Some("sources") | Some("paroles") => Tab::Lyrics,
             Some("shortcuts") | Some("raccourcis") => Tab::Shortcuts,
             Some("updates")
             | Some("update")
@@ -46,32 +43,31 @@ impl Tab {
             | Some("mise a jour")
             | Some("mises a jour")
             | Some("maj") => Tab::Updates,
-            Some("cache") | Some("diagnostics") | Some("diagnostic") => Tab::Cache,
-            _ => Tab::General,
+            Some("system") | Some("système") | Some("systeme") | Some("cache")
+            | Some("diagnostics") | Some("diagnostic") => Tab::System,
+            _ => Tab::Appearance,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Tab::General => "Général",
             Tab::Appearance => "Apparence",
-            Tab::Colors => "Couleurs",
-            Tab::Sources => "Sources & paroles",
+            Tab::Overlay => "Overlay",
+            Tab::Lyrics => "Paroles",
             Tab::Shortcuts => "Raccourcis",
             Tab::Updates => "Mises à jour",
-            Tab::Cache => "Cache & diagnostic",
+            Tab::System => "Système",
         }
     }
 }
 
-const ALL_TABS: [Tab; 7] = [
-    Tab::General,
+const ALL_TABS: [Tab; 6] = [
     Tab::Appearance,
-    Tab::Colors,
-    Tab::Sources,
+    Tab::Overlay,
+    Tab::Lyrics,
     Tab::Shortcuts,
     Tab::Updates,
-    Tab::Cache,
+    Tab::System,
 ];
 
 /// Short human age of a Unix timestamp.
@@ -350,7 +346,7 @@ impl SettingsApp {
         ui.separator();
     }
 
-    fn general_tab(&mut self, ui: &mut egui::Ui) {
+    fn overlay_tab(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.strong("Overlay");
         ui.separator();
@@ -452,29 +448,6 @@ impl SettingsApp {
                 ui.label(RichText::new(format!("{w} × {h} px (taille du style)")).weak());
             }
         });
-
-        ui.add_space(10.0);
-        ui.strong("Texte");
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Police :");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.config.overlay.font_family)
-                    .hint_text("Vide = police système par défaut")
-                    .desired_width(260.0),
-            );
-        });
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.font_size, 12.0..=120.0)
-                .text("Taille du texte (px)"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.line_height, 0.9..=2.0).text("Interligne"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.opacity, 0.2..=1.0)
-                .text("Opacité de l’overlay"),
-        );
 
         ui.add_space(10.0);
         ui.strong("Comportement");
@@ -606,11 +579,33 @@ impl SettingsApp {
             });
         }
         ui.label(
-            RichText::new(format!(
-                "Animation active : {}. Le préréglage « Better Lyrics (par défaut) » est le réglage d’usine.",
-                self.config.overlay.animation.label()
-            ))
+            RichText::new(
+                "« Better Lyrics (par défaut) » est le réglage d’usine : texte blanc fixe, balayage mot à mot, halo et défilement fluide.",
+            )
             .weak(),
+        );
+
+        ui.add_space(10.0);
+        ui.strong("Texte");
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Police :");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.overlay.font_family)
+                    .hint_text("Vide = police système par défaut")
+                    .desired_width(240.0),
+            );
+        });
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.font_size, 12.0..=120.0)
+                .text("Taille du texte (px)"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.line_height, 0.9..=2.0).text("Interligne"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.opacity, 0.2..=1.0)
+                .text("Opacité de l’overlay"),
         );
 
         ui.add_space(10.0);
@@ -635,7 +630,7 @@ impl SettingsApp {
         ui.separator();
         ui.checkbox(
             &mut self.config.overlay.outline,
-            "Contour pour la lisibilité (clair sur fond sombre, sombre sur fond clair)",
+            "Contour pour la lisibilité sur les fonds clairs",
         );
         ui.add_enabled(
             self.config.overlay.outline,
@@ -652,7 +647,7 @@ impl SettingsApp {
         );
         ui.checkbox(
             &mut self.config.overlay.show_credit,
-            "Source des paroles et crédit (obligatoire pour Unison)",
+            "Source des paroles (le crédit obligatoire Unison, lrc.red et YouLyPlus reste toujours affiché)",
         );
         ui.checkbox(
             &mut self.config.overlay.show_instrumental,
@@ -662,105 +657,9 @@ impl SettingsApp {
             &mut self.config.overlay.show_cover,
             "Pochette dans le panneau latéral",
         );
-
-        ui.add_space(10.0);
-        ui.strong("Police et couleurs");
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Police :");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.config.overlay.font_family)
-                    .hint_text("Vide = police système par défaut")
-                    .desired_width(240.0),
-            );
-        });
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.font_size, 12.0..=120.0)
-                .text("Taille du texte (px)"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.line_height, 0.9..=2.0).text("Interligne"),
-        );
-        ui.label(RichText::new("Les couleurs se règlent dans l’onglet « Couleurs ».").weak());
     }
 
-    fn color_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
-        ui.horizontal(|ui| {
-            ui.label(label);
-            let mut rgba = overlayrics_core::color::Rgba::from_hex(value)
-                .unwrap_or(overlayrics_core::color::Rgba::WHITE);
-            let mut color = Color32::from_rgba_unmultiplied(rgba.r, rgba.g, rgba.b, 255);
-            if ui.color_edit_button_srgba(&mut color).changed() {
-                let [r, g, b, _] = color.to_array();
-                rgba = overlayrics_core::color::Rgba::opaque(r, g, b);
-                *value = rgba.to_hex();
-            }
-            ui.add(egui::TextEdit::singleline(value).desired_width(90.0));
-            let [r, g, b, _] = color.to_array();
-            ui.colored_label(Color32::from_rgb(r, g, b), "■ aperçu");
-        });
-    }
-
-    fn colors_tab(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.strong("Mode de couleurs");
-        ui.separator();
-        ui.radio_value(&mut self.config.colors.mode, ColorMode::Auto, "Automatique : palette extraite de la pochette, contraste garanti (WCAG) sur fond clair ou sombre");
-        ui.radio_value(
-            &mut self.config.colors.mode,
-            ColorMode::Custom,
-            "Personnalisé : couleurs choisies manuellement",
-        );
-
-        ui.add_space(8.0);
-        let pal = &self.snapshot.palette;
-        ui.horizontal_wrapped(|ui| {
-            for (name, c) in [
-                ("Accent", pal.accent),
-                ("Chanté", pal.sung),
-                ("Non chanté", pal.unsung),
-                ("Fond", pal.background),
-                ("Chœurs", pal.backing),
-            ] {
-                ui.colored_label(Color32::from_rgb(c.r, c.g, c.b), "■");
-                ui.label(format!("{name} {}", c.to_hex()));
-                ui.add_space(10.0);
-            }
-        });
-        ui.label(RichText::new("Aperçu de la palette actuellement appliquée à l’overlay.").weak());
-
-        ui.add_space(10.0);
-        ui.strong("Couleurs");
-        ui.separator();
-        let enabled = self.config.colors.mode == ColorMode::Custom;
-        ui.add_enabled_ui(enabled, |ui| {
-            Self::color_row(
-                ui,
-                "Accent (mot chanté, halo, points) :",
-                &mut self.config.colors.accent,
-            );
-            Self::color_row(ui, "Texte chanté :", &mut self.config.colors.sung);
-            Self::color_row(ui, "Texte non chanté :", &mut self.config.colors.unsung);
-            Self::color_row(ui, "Fond :", &mut self.config.colors.background);
-            Self::color_row(
-                ui,
-                "Chœurs / voix secondaires :",
-                &mut self.config.colors.backing,
-            );
-        });
-        if enabled {
-            if ui.button("Couleurs par défaut").clicked() {
-                self.config.colors = ColorsConfig::default();
-            }
-        } else {
-            ui.label(RichText::new("Le mode automatique dérive les couleurs de la pochette ; le fond reste celui configuré.").weak());
-            ui.label(
-                RichText::new("Passez en mode personnalisé pour modifier chaque couleur.").weak(),
-            );
-        }
-    }
-
-    fn sources_tab(&mut self, ui: &mut egui::Ui) {
+    fn lyrics_tab(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.strong("Fournisseurs de paroles (ordre de priorité)");
         ui.separator();
@@ -803,7 +702,7 @@ impl SettingsApp {
         if changed {
             self.config.sources = sources;
         }
-        ui.label(RichText::new("Ordre : Better Lyrics (TTML syllabique) → Unison → LRCLIB. Le synchronisé mot à mot est préféré, puis le synchronisé ligne, puis le texte brut ; les correspondances sont vérifiées (durée, artiste) pour ne jamais inventer de synchronisation.").weak());
+        ui.label(RichText::new("Cinq sources, sans compte : Better Lyrics (TTML syllabique), Unison, LRCLIB, YouLyPlus et lrc.red. Le synchronisé mot à mot est préféré, puis le synchronisé ligne, puis le texte brut ; les correspondances sont vérifiées (durée, artiste) pour ne jamais inventer de synchronisation.").weak());
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Clé API Better Lyrics (X-API-Key) :");
@@ -813,7 +712,7 @@ impl SettingsApp {
                     .desired_width(280.0),
             );
         });
-        ui.label(RichText::new("Facultative : les résultats déjà en cache fonctionnent sans clé. Les crédits Unison sont affichés automatiquement.").weak());
+        ui.label(RichText::new("Facultative : les résultats déjà en cache fonctionnent sans clé. Le crédit Unison, lrc.red et YouLyPlus est toujours affiché.").weak());
 
         ui.add_space(12.0);
         ui.strong("Recherche manuelle et import");
@@ -1082,7 +981,7 @@ impl SettingsApp {
         }
     }
 
-    fn cache_tab(&mut self, ui: &mut egui::Ui) {
+    fn system_tab(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.strong("Cache");
         ui.separator();
@@ -1190,13 +1089,12 @@ impl eframe::App for SettingsApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     match self.tab {
-                        Tab::General => self.general_tab(ui),
                         Tab::Appearance => self.appearance_tab(ui),
-                        Tab::Colors => self.colors_tab(ui),
-                        Tab::Sources => self.sources_tab(ui),
+                        Tab::Overlay => self.overlay_tab(ui),
+                        Tab::Lyrics => self.lyrics_tab(ui),
                         Tab::Shortcuts => self.shortcuts_tab(ui),
                         Tab::Updates => self.updates_tab(ui),
-                        Tab::Cache => self.cache_tab(ui),
+                        Tab::System => self.system_tab(ui),
                     }
                     ui.add_space(16.0);
                 });

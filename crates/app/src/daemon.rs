@@ -1,5 +1,5 @@
-//! Daemon state: media selection, sync clock, lyrics fetching/caching, cover
-//! palette, offsets, manual choices, configuration and IPC commands.
+//! Daemon state: media selection, sync clock, lyrics fetching/caching, cover,
+//! offsets, manual choices, configuration and IPC commands.
 
 use std::sync::Arc;
 
@@ -8,7 +8,6 @@ use image::RgbaImage;
 use overlayrics_core::cache::{ChoiceStore, LyricsCache, OffsetStore, TrackChoice};
 use overlayrics_core::clean::clean_title;
 use overlayrics_core::clock::{Monotonic, SyncClock, TimeSource};
-use overlayrics_core::color::Rgba;
 use overlayrics_core::config::{Config, ShortcutsConfig};
 use overlayrics_core::model::{LyricsDoc, TrackInfo};
 use overlayrics_core::palette::Palette;
@@ -44,7 +43,6 @@ pub enum AppEvent {
     CoverDone {
         key: String,
         image: Option<Arc<RgbaImage>>,
-        palette: Option<Palette>,
     },
     SearchDone {
         generation: u64,
@@ -84,7 +82,7 @@ pub struct Daemon {
     pub search_generation: u64,
     pub fetch_generation: u64,
     pub manual_choice: Option<String>,
-    pub palette_cover: Option<Palette>,
+    /// Fixed Better Lyrics white palette (no automatic cover colours).
     pub palette: Palette,
     pub cover_image: Option<Arc<RgbaImage>>,
     pub cover_generation: u64,
@@ -144,7 +142,7 @@ impl Daemon {
         let choices = ChoiceStore::load(&paths.choices_file);
         let offsets = OffsetStore::load(&paths.offsets_file);
         let provider = Arc::new(ProviderCtx::new(cfg.sources.betterlyrics_api_key.clone()));
-        let palette = Palette::resolve(&cfg.colors, None);
+        let palette = Palette::better_lyrics();
         let autostart_installed = paths.autostart_file().exists();
         Self {
             paths,
@@ -166,7 +164,6 @@ impl Daemon {
             search_generation: 0,
             fetch_generation: 0,
             manual_choice: None,
-            palette_cover: None,
             palette,
             cover_image: None,
             cover_generation: 0,
@@ -418,10 +415,6 @@ impl Daemon {
         }
     }
 
-    pub fn refresh_palette(&mut self) {
-        self.palette = Palette::resolve(&self.cfg.colors, self.palette_cover.as_ref());
-    }
-
     // ------------------------------------------------------------------
     // Media selection
     // ------------------------------------------------------------------
@@ -596,9 +589,7 @@ impl Daemon {
         self.manual_choice = None;
         self.fetch_generation += 1;
         self.cover_image = None;
-        self.palette_cover = None;
         self.cover_generation += 1;
-        self.refresh_palette();
         self.clock.reset_track(now_ns(), 0, None, false);
     }
 
@@ -616,9 +607,7 @@ impl Daemon {
         self.preview = None;
         self.manual_choice = None;
         self.cover_image = None;
-        self.palette_cover = None;
         self.cover_generation += 1;
-        self.refresh_palette();
         self.fetch_generation += 1;
 
         let key = self.track_key.clone();
@@ -719,7 +708,7 @@ impl Daemon {
         if let Some(bytes) = self.cache.load_cover(key) {
             if let Ok(img) = image::load_from_memory(&bytes) {
                 let rgba = img.to_rgba8();
-                self.apply_cover(key, rgba, None);
+                self.apply_cover(key, rgba);
                 // Refresh from the player artwork URL / online sources in the background
                 // only when the cache is absent; cached covers are kept.
                 return;
@@ -732,7 +721,6 @@ impl Daemon {
         let cache = self.cache.clone();
         let tx = self.tx.clone();
         let key = key.to_string();
-        let bg = self.cfg_background_rgba();
         let art_url = track.art_url.clone();
         tracing::info!(title = %track.title, "recherche de la pochette");
         self.tokio.spawn(async move {
@@ -743,49 +731,31 @@ impl Daemon {
                     match image::load_from_memory(&cover.bytes) {
                         Ok(img) => {
                             let rgba = img.to_rgba8();
-                            let palette = Palette::from_cover(&rgba, bg);
                             tracing::info!(source = %cover.source, "pochette récupérée");
                             let _ = tx.send(AppEvent::CoverDone {
                                 key,
                                 image: Some(Arc::new(rgba)),
-                                palette: Some(palette),
                             });
                         }
                         Err(e) => {
                             tracing::warn!("pochette illisible : {e}");
-                            let _ = tx.send(AppEvent::CoverDone {
-                                key,
-                                image: None,
-                                palette: None,
-                            });
+                            let _ = tx.send(AppEvent::CoverDone { key, image: None });
                         }
                     }
                 }
                 None => {
-                    let _ = tx.send(AppEvent::CoverDone {
-                        key,
-                        image: None,
-                        palette: None,
-                    });
+                    let _ = tx.send(AppEvent::CoverDone { key, image: None });
                 }
             }
         });
     }
 
-    fn cfg_background_rgba(&self) -> Rgba {
-        Rgba::from_hex(&self.cfg.colors.background).unwrap_or(Rgba::opaque(20, 18, 26))
-    }
-
-    fn apply_cover(&mut self, key: &str, image: RgbaImage, palette: Option<Palette>) {
+    fn apply_cover(&mut self, key: &str, image: RgbaImage) {
         if key != self.track_key {
             return;
         }
-        let bg = self.cfg_background_rgba();
-        let palette = palette.unwrap_or_else(|| Palette::from_cover(&image, bg));
         self.cover_image = Some(Arc::new(image));
-        self.palette_cover = Some(palette);
         self.cover_generation += 1;
-        self.refresh_palette();
     }
 
     pub fn handle_fetch_done(
@@ -860,22 +830,13 @@ impl Daemon {
         }
     }
 
-    pub fn handle_cover_done(
-        &mut self,
-        key: String,
-        image: Option<Arc<RgbaImage>>,
-        palette: Option<Palette>,
-    ) {
+    pub fn handle_cover_done(&mut self, key: String, image: Option<Arc<RgbaImage>>) {
         if key != self.track_key {
             return;
         }
         let Some(image) = image else { return };
-        let bg = self.cfg_background_rgba();
-        let palette = palette.unwrap_or_else(|| Palette::from_cover(&image, bg));
         self.cover_image = Some(image);
-        self.palette_cover = Some(palette);
         self.cover_generation += 1;
-        self.refresh_palette();
     }
 
     pub fn handle_search_done(&mut self, generation: u64, candidates: Vec<LyricsCandidate>) {
@@ -920,7 +881,6 @@ impl Daemon {
             ));
             tracing::info!("clé API Better Lyrics mise à jour");
         }
-        self.refresh_palette();
         if old_shortcuts != &self.cfg.shortcuts {
             let _ = self.shortcuts_tx.send(self.cfg.shortcuts.clone());
         }
@@ -1089,8 +1049,6 @@ impl Daemon {
                         json!({
                             "preset": p.id(),
                             "label": p.label(),
-                            "animation": self.cfg.overlay.animation.id(),
-                            "animation_label": self.cfg.overlay.animation.label(),
                             "font_size": self.cfg.overlay.font_size,
                             "background": self.cfg.overlay.background,
                             "background_opacity": self.cfg.overlay.background_opacity,

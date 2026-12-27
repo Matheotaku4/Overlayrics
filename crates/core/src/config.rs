@@ -67,53 +67,6 @@ impl std::str::FromStr for Style {
     }
 }
 
-/// Lyrics animation engine used by the renderer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum AnimationStyle {
-    /// Better Lyrics default theme: word-by-word highlight, letter wave,
-    /// wobble, halo and eased scrolling.
-    #[default]
-    BetterLyrics,
-    /// Apple Music style: feathered sweep, word float and held-word emphasis.
-    AppleMusic,
-}
-
-impl AnimationStyle {
-    pub const ALL: [AnimationStyle; 2] = [AnimationStyle::BetterLyrics, AnimationStyle::AppleMusic];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            AnimationStyle::BetterLyrics => "Better Lyrics (par défaut)",
-            AnimationStyle::AppleMusic => "Apple Music",
-        }
-    }
-
-    pub fn id(self) -> &'static str {
-        match self {
-            AnimationStyle::BetterLyrics => "better_lyrics",
-            AnimationStyle::AppleMusic => "apple_music",
-        }
-    }
-}
-
-impl std::str::FromStr for AnimationStyle {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "better_lyrics" | "better-lyrics" | "betterlyrics" | "better lyrics" | "default"
-            | "défaut" | "defaut" | "par défaut" | "par defaut" => {
-                Ok(AnimationStyle::BetterLyrics)
-            }
-            "apple_music" | "apple-music" | "applemusic" | "apple music" | "apple" => {
-                Ok(AnimationStyle::AppleMusic)
-            }
-            other => Err(format!("animation inconnue : {other}")),
-        }
-    }
-}
-
 /// Anchor presets for the overlay on its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -160,16 +113,6 @@ impl PositionPreset {
             PositionPreset::Custom => "Personnalisée",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ColorMode {
-    /// Palette extracted from the cover art.
-    #[default]
-    Auto,
-    /// Colours chosen in the settings.
-    Custom,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -221,8 +164,6 @@ pub struct OverlayConfig {
     pub height: Option<u32>,
     /// Font family name. Empty = system sans-serif.
     pub font_family: String,
-    /// Animation engine: Better Lyrics (default) or Apple Music.
-    pub animation: AnimationStyle,
     pub font_size: f32,
     pub line_height: f32,
     /// Opacity of the whole overlay (0..1).
@@ -238,7 +179,8 @@ pub struct OverlayConfig {
     pub offset_ms: i32,
     /// Show the cover in the side panel when available.
     pub show_cover: bool,
-    /// Show source credit (required for Unison lyrics).
+    /// Show the source label under the lyrics. The credit required by some
+    /// sources (Unison, lrc.red, YouLyPlus) is always shown.
     pub show_credit: bool,
     /// Show the animated dots during instrumental gaps.
     pub show_instrumental: bool,
@@ -257,7 +199,6 @@ impl Default for OverlayConfig {
             width: None,
             height: None,
             font_family: String::new(),
-            animation: AnimationStyle::BetterLyrics,
             font_size: 44.0,
             line_height: 1.25,
             opacity: 0.97,
@@ -316,38 +257,15 @@ impl OverlayConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct ColorsConfig {
-    pub mode: ColorMode,
-    pub accent: String,
-    pub sung: String,
-    pub unsung: String,
-    pub background: String,
-    pub backing: String,
-}
-
-impl Default for ColorsConfig {
-    fn default() -> Self {
-        Self {
-            mode: ColorMode::Auto,
-            accent: "#ffb4a8".into(),
-            sung: "#ffffff".into(),
-            unsung: "#f2e9e4".into(),
-            background: "#0b0b10".into(),
-            backing: "#e8c27a".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct SourcesConfig {
-    /// Enabled sources in priority order. Known ids: `betterlyrics`, `unison`, `lrclib`.
+    /// Enabled sources in priority order. Known ids: `betterlyrics`, `unison`,
+    /// `lrclib`, `youlyplus`, `lrcred`.
     pub order: Vec<String>,
     /// Optional Better Lyrics API key (`X-API-Key`). Cached results work without it.
     pub betterlyrics_api_key: String,
 }
 
-pub const SOURCE_IDS: [&str; 3] = ["betterlyrics", "unison", "lrclib"];
+pub const SOURCE_IDS: [&str; 5] = ["betterlyrics", "unison", "lrclib", "youlyplus", "lrcred"];
 
 impl Default for SourcesConfig {
     fn default() -> Self {
@@ -495,7 +413,6 @@ impl Default for UpdateConfig {
 pub struct Config {
     pub general: GeneralConfig,
     pub overlay: OverlayConfig,
-    pub colors: ColorsConfig,
     pub sources: SourcesConfig,
     pub shortcuts: ShortcutsConfig,
     pub update: UpdateConfig,
@@ -597,33 +514,8 @@ impl Config {
         }
         o.font_family = o.font_family.trim().to_string();
 
-        for c in [
-            &mut self.colors.accent,
-            &mut self.colors.sung,
-            &mut self.colors.unsung,
-            &mut self.colors.background,
-            &mut self.colors.backing,
-        ] {
-            if crate::color::Rgba::from_hex(c).is_none() {
-                *c = ColorsConfig::default().accent_or(c);
-            }
-        }
-
         self.sources.betterlyrics_api_key = self.sources.betterlyrics_api_key.trim().to_string();
         self.sources.order = self.sources.enabled();
-    }
-}
-
-impl ColorsConfig {
-    fn accent_or(&self, field: &str) -> String {
-        let d = ColorsConfig::default();
-        match field {
-            "sung" => d.sung,
-            "unsung" => d.unsung,
-            "background" => d.background,
-            "backing" => d.backing,
-            _ => d.accent,
-        }
     }
 }
 
@@ -666,7 +558,6 @@ mod tests {
         cfg.general.fps_limit = 1000;
         cfg.overlay.font_size = 900.0;
         cfg.overlay.opacity = 5.0;
-        cfg.colors.accent = "not-a-color".into();
         cfg.sources.order = vec![
             "lrclib".into(),
             "unknown".into(),
@@ -677,7 +568,6 @@ mod tests {
         assert_eq!(cfg.general.fps_limit, 144);
         assert_eq!(cfg.overlay.font_size, 160.0);
         assert_eq!(cfg.overlay.opacity, 1.0);
-        assert_eq!(cfg.colors.accent, "#ffb4a8");
         assert_eq!(cfg.sources.order, vec!["lrclib", "betterlyrics"]);
     }
 
@@ -703,29 +593,15 @@ mod tests {
     }
 
     #[test]
-    fn animation_style_defaults_and_parses() {
-        let cfg = Config::default();
-        assert_eq!(cfg.overlay.animation, AnimationStyle::BetterLyrics);
-        let text = toml::to_string_pretty(&cfg).unwrap();
-        assert!(text.contains("animation = \"better_lyrics\""), "{text}");
-        let mut cfg = Config::default();
-        cfg.overlay.animation = AnimationStyle::AppleMusic;
-        let text = toml::to_string_pretty(&cfg).unwrap();
-        let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.overlay.animation, AnimationStyle::AppleMusic);
-        // Older config files without the field fall back to Better Lyrics.
-        let old: Config = toml::from_str("[overlay]\nfont_size = 40.0\n").unwrap();
-        assert_eq!(old.overlay.animation, AnimationStyle::BetterLyrics);
-        assert_eq!(
-            "apple music".parse::<AnimationStyle>().unwrap(),
-            AnimationStyle::AppleMusic
-        );
-        assert_eq!(
-            "défaut".parse::<AnimationStyle>().unwrap(),
-            AnimationStyle::BetterLyrics
-        );
-        assert!("inconnu".parse::<AnimationStyle>().is_err());
-        assert_eq!(AnimationStyle::ALL.len(), 2);
+    fn old_config_fields_are_ignored() {
+        // Configurations written before 0.5.0 may still carry the removed
+        // `animation` and `[colors]` fields: they load without error.
+        let old: Config = toml::from_str(
+            "[overlay]\nfont_size = 40.0\nanimation = \"apple_music\"\n\n[colors]\nmode = \"auto\"\n",
+        )
+        .unwrap();
+        assert_eq!(old.overlay.font_size, 40.0);
+        assert_eq!(old.sources.order, SOURCE_IDS.to_vec());
     }
 
     #[test]
@@ -740,13 +616,27 @@ mod tests {
     #[test]
     fn source_order_helpers() {
         let mut s = SourcesConfig::default();
-        assert_eq!(s.enabled(), vec!["betterlyrics", "unison", "lrclib"]);
+        assert_eq!(
+            s.enabled(),
+            vec!["betterlyrics", "unison", "lrclib", "youlyplus", "lrcred"]
+        );
+        assert!(s.is_enabled("youlyplus"));
+        assert!(s.is_enabled("lrcred"));
         s.set_enabled("unison", false);
-        assert_eq!(s.enabled(), vec!["betterlyrics", "lrclib"]);
+        assert_eq!(
+            s.enabled(),
+            vec!["betterlyrics", "lrclib", "youlyplus", "lrcred"]
+        );
         s.move_source("lrclib", -1);
-        assert_eq!(s.enabled(), vec!["lrclib", "betterlyrics"]);
+        assert_eq!(
+            s.enabled(),
+            vec!["lrclib", "betterlyrics", "youlyplus", "lrcred"]
+        );
         s.set_enabled("unison", true);
-        assert_eq!(s.enabled(), vec!["lrclib", "betterlyrics", "unison"]);
+        assert_eq!(
+            s.enabled(),
+            vec!["lrclib", "betterlyrics", "youlyplus", "lrcred", "unison"]
+        );
     }
 
     #[test]

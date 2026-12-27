@@ -1,4 +1,5 @@
-//! Lyrics providers (Better Lyrics API, Unison, LRCLIB) and cover art lookup.
+//! Lyrics providers (Better Lyrics API, Unison, LRCLIB, YouLyPlus, lrc.red)
+//! and cover art lookup.
 //!
 //! Each provider is a module behind the same candidate/fetch interface. The
 //! orchestrator runs the enabled sources in order, throttles requests and picks
@@ -8,6 +9,8 @@
 pub mod betterlyrics;
 pub mod cover;
 pub mod lrclib;
+pub mod lrcred;
+pub mod lyricsplus;
 pub mod unison;
 
 use std::collections::HashMap;
@@ -80,12 +83,21 @@ pub enum FetchRef {
         album: Option<String>,
         duration_s: Option<u64>,
     },
+    YouLyPlus {
+        title: String,
+        artist: String,
+        album: String,
+        duration_s: u64,
+    },
+    Lrcred {
+        isrc: String,
+    },
 }
 
 /// A lyrics candidate shown in the manual chooser.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LyricsCandidate {
-    /// `betterlyrics`, `unison` or `lrclib`.
+    /// `betterlyrics`, `unison`, `lrclib`, `youlyplus` or `lrcred`.
     pub source: String,
     pub source_label: String,
     pub id: String,
@@ -231,6 +243,8 @@ pub(super) fn throttle_ms(provider: &str) -> u64 {
         "lrclib" => 400,
         "betterlyrics" => 250,
         "unison" => 150,
+        "youlyplus" => 250,
+        "lrcred" => 500,
         "musicbrainz" => 1100,
         _ => 300,
     }
@@ -283,6 +297,8 @@ pub async fn auto_fetch(
             "betterlyrics" => betterlyrics::auto(ctx, track, opts).await,
             "unison" => unison::auto(ctx, track, opts).await,
             "lrclib" => lrclib::auto(ctx, track, opts).await,
+            "youlyplus" => lyricsplus::auto(ctx, track, opts).await,
+            "lrcred" => lrcred::auto(ctx, track, opts).await,
             _ => Ok(None),
         };
         match result {
@@ -348,6 +364,8 @@ pub async fn search_all(
             "betterlyrics" => betterlyrics::search(ctx, query, hint).await,
             "unison" => unison::search(ctx, query, hint).await,
             "lrclib" => lrclib::search(ctx, query, hint).await,
+            "youlyplus" => lyricsplus::search(ctx, query, hint).await,
+            "lrcred" => lrcred::search(ctx, query, hint).await,
             _ => Ok(Vec::new()),
         };
         match result {
@@ -424,6 +442,13 @@ pub async fn fetch_candidate(
             )
             .await
         }
+        FetchRef::YouLyPlus {
+            title,
+            artist,
+            album,
+            duration_s,
+        } => lyricsplus::fetch_lyrics(ctx, title, artist, album, *duration_s).await,
+        FetchRef::Lrcred { isrc } => lrcred::fetch_lyrics(ctx, isrc).await,
     }
 }
 
@@ -457,6 +482,8 @@ pub fn provider_label(source: &str) -> &'static str {
         "betterlyrics" => "Better Lyrics API",
         "unison" => "Unison",
         "lrclib" => "LRCLIB",
+        "youlyplus" => "YouLyPlus",
+        "lrcred" => "lrc.red",
         "file" => "Fichier local",
         _ => "Inconnue",
     }
@@ -496,6 +523,8 @@ mod tests {
         assert_eq!(c.key(), "lrclib:42");
         assert_eq!(c.sync_label(), "LRC · ligne");
         assert_eq!(provider_label("unison"), "Unison");
+        assert_eq!(provider_label("youlyplus"), "YouLyPlus");
+        assert_eq!(provider_label("lrcred"), "lrc.red");
     }
 
     #[test]

@@ -55,6 +55,8 @@ pub enum LyricsFormat {
     Lrc,
     EnhancedLrc,
     Ttml,
+    /// Canonical JSON timeline of the LyricsPlus backend (YouLyPlus).
+    Kpoe,
 }
 
 impl LyricsFormat {
@@ -64,11 +66,13 @@ impl LyricsFormat {
             LyricsFormat::Lrc => "LRC",
             LyricsFormat::EnhancedLrc => "LRC enrichi",
             LyricsFormat::Ttml => "TTML",
+            LyricsFormat::Kpoe => "KPoe",
         }
     }
 }
 
-/// Attribution that must stay visible when lyrics come from Unison.
+/// Attribution that stays visible when lyrics come from Unison, YouLyPlus or
+/// lrc.red.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceCredit {
     /// Service name, e.g. `Unison`.
@@ -233,7 +237,8 @@ impl LyricLine {
 /// Complete lyrics document for one track.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LyricsDoc {
-    /// Machine identifier of the source (`betterlyrics`, `unison`, `lrclib`, `file`, `none`).
+    /// Machine identifier of the source (`betterlyrics`, `unison`, `lrclib`,
+    /// `youlyplus`, `lrcred`, `file`, `none`).
     pub source: String,
     /// Human readable source name.
     pub source_label: String,

@@ -86,8 +86,8 @@ enum Commands {
     ResetTrackOffset,
     /// Change de style : karaoke, scroll, panel ou next
     Style { value: Option<String> },
-    /// Applique un préréglage d'apparence : better_lyrics (défaut), apple_music,
-    /// minimal, size_small, size_normal, size_large, opacity_normal, opacity_light,
+    /// Applique un préréglage d'apparence : better_lyrics (défaut), minimal,
+    /// size_small, size_normal, size_large, opacity_normal, opacity_light,
     /// opacity_none. Sans argument : liste les préréglages.
     Preset { value: Option<String> },
     /// Gestion des paroles : next, search, import, none, clear
@@ -111,7 +111,7 @@ enum Commands {
     Watch,
     /// Ouvre la fenêtre de réglages (processus séparé)
     Settings {
-        /// Onglet initial : general, appearance, colors, sources, shortcuts, updates, cache
+        /// Onglet initial : appearance, overlay, lyrics, shortcuts, updates, system
         #[arg(long)]
         tab: Option<String>,
     },
@@ -242,8 +242,7 @@ fn print_state_text(state: &StateSnapshot) {
         if state.edit_mode { "oui" } else { "non" }
     );
     println!(
-        "  animation : {} · texte {} px · fond {}",
-        state.config.overlay.animation.label(),
+        "  texte     : {} px · fond {}",
         state.config.overlay.font_size,
         if state.config.overlay.background {
             format!(
@@ -550,11 +549,7 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
             let data = reply.data.clone().unwrap_or(serde_json::json!({}));
             let label = data.get("label").and_then(|v| v.as_str()).unwrap_or("");
             let id = data.get("preset").and_then(|v| v.as_str()).unwrap_or("");
-            let animation = data
-                .get("animation_label")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            println!("Préréglage appliqué : {label} ({id}) · animation : {animation}");
+            println!("Préréglage appliqué : {label} ({id})");
         }
         Commands::Style { .. } => {
             if let Some(style) = reply

@@ -1,42 +1,43 @@
-//! Named appearance presets: the default Better Lyrics look, the Apple Music
-//! animation, text size presets and opacity presets (including the Minimal
-//! gaming preset with small lyrics and no background).
+//! Named appearance presets: the default Better Lyrics look (white lyrics),
+//! text size presets, opacity presets and the Minimal gaming preset.
 //!
 //! A preset is an action: it writes a coherent set of values into the
 //! configuration. Nothing else is stored, so the settings window, the CLI and
 //! the config file always agree.
 
-use crate::config::{AnimationStyle, Config, OverlayConfig};
+use crate::config::{Config, OverlayConfig};
 
 /// Grouping used by the settings window and by `overlayrics preset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PresetGroup {
-    Animation,
+    Default,
     Size,
     Opacity,
+    Gaming,
 }
 
 impl PresetGroup {
-    pub const ALL: [PresetGroup; 3] = [
-        PresetGroup::Animation,
+    pub const ALL: [PresetGroup; 4] = [
+        PresetGroup::Default,
         PresetGroup::Size,
         PresetGroup::Opacity,
+        PresetGroup::Gaming,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            PresetGroup::Animation => "Animation",
+            PresetGroup::Default => "Par défaut",
             PresetGroup::Size => "Taille",
             PresetGroup::Opacity => "Opacité",
+            PresetGroup::Gaming => "Jeu",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Preset {
-    /// Default preset: Better Lyrics animation with the reference look.
+    /// Default preset: Better Lyrics white look.
     BetterLyrics,
-    AppleMusic,
     SizeSmall,
     SizeNormal,
     SizeLarge,
@@ -48,9 +49,8 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 9] = [
+    pub const ALL: [Preset; 8] = [
         Preset::BetterLyrics,
-        Preset::AppleMusic,
         Preset::SizeSmall,
         Preset::SizeNormal,
         Preset::SizeLarge,
@@ -63,7 +63,6 @@ impl Preset {
     pub fn id(self) -> &'static str {
         match self {
             Preset::BetterLyrics => "better_lyrics",
-            Preset::AppleMusic => "apple_music",
             Preset::SizeSmall => "size_small",
             Preset::SizeNormal => "size_normal",
             Preset::SizeLarge => "size_large",
@@ -77,7 +76,6 @@ impl Preset {
     pub fn label(self) -> &'static str {
         match self {
             Preset::BetterLyrics => "Better Lyrics (par défaut)",
-            Preset::AppleMusic => "Apple Music",
             Preset::SizeSmall => "Petit (30 px)",
             Preset::SizeNormal => "Normal (44 px)",
             Preset::SizeLarge => "Grand (60 px)",
@@ -91,10 +89,7 @@ impl Preset {
     pub fn description(self) -> &'static str {
         match self {
             Preset::BetterLyrics => {
-                "Animation Better Lyrics, taille 44 px, fond translucide à 42 % — le préréglage par défaut"
-            }
-            Preset::AppleMusic => {
-                "Animation Apple Music (sweep adouci, mots qui flottent), mêmes taille et opacité"
+                "Look Better Lyrics : texte blanc, taille 44 px, fond translucide à 42 % — le préréglage par défaut"
             }
             Preset::SizeSmall => "Texte de 30 px, interligne 1,20",
             Preset::SizeNormal => "Texte de 44 px, interligne 1,25 (valeur par défaut)",
@@ -110,12 +105,12 @@ impl Preset {
 
     pub fn group(self) -> PresetGroup {
         match self {
-            Preset::BetterLyrics | Preset::AppleMusic => PresetGroup::Animation,
+            Preset::BetterLyrics => PresetGroup::Default,
             Preset::SizeSmall | Preset::SizeNormal | Preset::SizeLarge => PresetGroup::Size,
-            Preset::OpacityNormal
-            | Preset::OpacityLight
-            | Preset::OpacityNone
-            | Preset::Minimal => PresetGroup::Opacity,
+            Preset::OpacityNormal | Preset::OpacityLight | Preset::OpacityNone => {
+                PresetGroup::Opacity
+            }
+            Preset::Minimal => PresetGroup::Gaming,
         }
     }
 
@@ -127,18 +122,11 @@ impl Preset {
     }
 
     /// Apply the preset to a configuration. Fields outside the preset's scope
-    /// (position, font family, colours, style, timing offset…) are kept.
+    /// (position, font family, style, timing offset…) are kept.
     pub fn apply(self, cfg: &mut Config) {
         let o = &mut cfg.overlay;
         match self {
-            Preset::BetterLyrics => {
-                o.animation = AnimationStyle::BetterLyrics;
-                reset_look(o);
-            }
-            Preset::AppleMusic => {
-                o.animation = AnimationStyle::AppleMusic;
-                reset_look(o);
-            }
+            Preset::BetterLyrics => default_look(o),
             Preset::SizeSmall => {
                 o.font_size = 30.0;
                 o.line_height = 1.2;
@@ -180,15 +168,15 @@ impl Preset {
                 o.show_cover = false;
                 o.show_track_info = false;
                 o.show_instrumental = true;
-                // The source credit is required for Unison lyrics: keep it.
+                // Source credits (Unison, lrc.red) must stay visible.
                 o.show_credit = true;
             }
         }
     }
 }
 
-/// Reference look shared by the two animation presets.
-fn reset_look(o: &mut OverlayConfig) {
+/// Reference Better Lyrics look: white lyrics, 44 px, translucent dark panel.
+fn default_look(o: &mut OverlayConfig) {
     o.font_size = 44.0;
     o.line_height = 1.25;
     o.opacity = 0.97;
@@ -212,9 +200,6 @@ impl std::str::FromStr for Preset {
         match key.as_str() {
             "better_lyrics" | "better-lyrics" | "betterlyrics" | "better lyrics" | "default"
             | "defaut" | "par defaut" => Ok(Preset::BetterLyrics),
-            "apple_music" | "apple-music" | "applemusic" | "apple music" | "apple" => {
-                Ok(Preset::AppleMusic)
-            }
             "size_small" | "small" | "petit" | "petite" => Ok(Preset::SizeSmall),
             "size_normal" | "size_medium" | "medium" | "moyen" | "moyenne" => {
                 Ok(Preset::SizeNormal)
@@ -239,11 +224,19 @@ mod tests {
     #[test]
     fn default_config_uses_better_lyrics_preset() {
         let cfg = Config::default();
-        assert_eq!(cfg.overlay.animation, AnimationStyle::BetterLyrics);
         assert_eq!(cfg.overlay.font_size, 44.0);
         assert_eq!(cfg.overlay.background_opacity, 0.42);
         assert!(cfg.overlay.background);
         assert_eq!(Preset::BetterLyrics.label(), "Better Lyrics (par défaut)");
+        assert_eq!(
+            Preset::BetterLyrics
+                .description()
+                .split('—')
+                .next()
+                .unwrap()
+                .trim(),
+            "Look Better Lyrics : texte blanc, taille 44 px, fond translucide à 42 %"
+        );
     }
 
     #[test]
@@ -252,44 +245,38 @@ mod tests {
             assert_eq!(p.id().parse::<Preset>().unwrap(), p, "id {}", p.id());
         }
         assert_eq!("défaut".parse::<Preset>().unwrap(), Preset::BetterLyrics);
-        assert_eq!("apple music".parse::<Preset>().unwrap(), Preset::AppleMusic);
         assert_eq!("petit".parse::<Preset>().unwrap(), Preset::SizeSmall);
         assert_eq!("grand".parse::<Preset>().unwrap(), Preset::SizeLarge);
         assert_eq!("sans fond".parse::<Preset>().unwrap(), Preset::OpacityNone);
         assert_eq!("jeu".parse::<Preset>().unwrap(), Preset::Minimal);
+        // The Apple Music preset was removed in 0.5.0.
+        assert!("apple_music".parse::<Preset>().is_err());
+        assert!("apple music".parse::<Preset>().is_err());
         assert!("inconnu".parse::<Preset>().is_err());
+        assert_eq!(Preset::ALL.len(), 8);
         // Every group lists its presets.
-        assert_eq!(Preset::group_presets(PresetGroup::Animation).len(), 2);
+        assert_eq!(Preset::group_presets(PresetGroup::Default).len(), 1);
         assert_eq!(Preset::group_presets(PresetGroup::Size).len(), 3);
-        assert_eq!(Preset::group_presets(PresetGroup::Opacity).len(), 4);
+        assert_eq!(Preset::group_presets(PresetGroup::Opacity).len(), 3);
+        assert_eq!(Preset::group_presets(PresetGroup::Gaming).len(), 1);
     }
 
     #[test]
     fn better_lyrics_preset_restores_default_look() {
         let mut cfg = Config::default();
-        cfg.overlay.animation = AnimationStyle::AppleMusic;
         cfg.overlay.font_size = 30.0;
         cfg.overlay.background = false;
         cfg.overlay.background_opacity = 0.0;
+        cfg.overlay.show_track_info = false;
         cfg.overlay.position = crate::config::PositionPreset::TopLeft;
         Preset::BetterLyrics.apply(&mut cfg);
-        assert_eq!(cfg.overlay.animation, AnimationStyle::BetterLyrics);
         assert_eq!(cfg.overlay.font_size, 44.0);
         assert!(cfg.overlay.background);
         assert_eq!(cfg.overlay.background_opacity, 0.42);
         assert_eq!(cfg.overlay.radius, 22.0);
+        assert!(cfg.overlay.show_track_info);
         // Position stays untouched.
         assert_eq!(cfg.overlay.position, crate::config::PositionPreset::TopLeft);
-    }
-
-    #[test]
-    fn apple_music_preset_switches_animation_only() {
-        let mut cfg = Config::default();
-        cfg.overlay.font_size = 52.0;
-        Preset::AppleMusic.apply(&mut cfg);
-        assert_eq!(cfg.overlay.animation, AnimationStyle::AppleMusic);
-        assert_eq!(cfg.overlay.font_size, 44.0);
-        assert!(cfg.overlay.background);
     }
 
     #[test]
@@ -348,7 +335,7 @@ mod tests {
         assert!(o.outline_width >= 2.0);
         assert!(!o.show_track_info);
         assert!(!o.show_cover);
-        assert!(o.show_credit, "Unison credit stays visible");
+        assert!(o.show_credit, "source credit stays visible");
         // The rest of the configuration is preserved.
         assert_eq!(cfg.general.style, crate::config::Style::Scroll);
         assert_eq!(o.position, crate::config::PositionPreset::TopRight);

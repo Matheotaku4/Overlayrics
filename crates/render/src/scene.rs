@@ -10,7 +10,7 @@ use overlayrics_core::anim::{
     self, focus_side_adjust, Easing, FocusConfig, FocusLook, PartState, ScrollRole,
 };
 use overlayrics_core::color::Rgba;
-use overlayrics_core::config::{AnimationStyle, Style};
+use overlayrics_core::config::Style;
 use overlayrics_core::model::{LyricLine, LyricWord, LyricsDoc, SyncLevel};
 use overlayrics_core::palette::Palette;
 
@@ -302,92 +302,6 @@ fn scale_quads(quads: &mut [GlyphDraw], scale: f32, cx: f32, cy: f32) {
     }
 }
 
-/// Paint of one glyph or timed unit under the Apple Music sweep: unsung
-/// before the word starts, sung once it ends, and a soft feathered edge that
-/// travels left to right between the two. Returns the paint and the sweep
-/// edges when the edge crosses the unit.
-#[allow(clippy::too_many_arguments)]
-fn apple_paint(
-    t_ms: f32,
-    start_ms: f32,
-    end_ms: f32,
-    x0: f32,
-    x1: f32,
-    feather_px: f32,
-    unsung: [f32; 4],
-    sung: [f32; 4],
-) -> (Paint, Option<(f32, f32)>) {
-    let progress = anim::apple_sweep_progress(t_ms, start_ms, end_ms);
-    if progress <= 0.0 {
-        let paint = Paint {
-            a: unsung,
-            b: unsung,
-            sweep: [0.0, 0.0],
-            use_sweep: false,
-            blur: 0.0,
-        };
-        (paint, None)
-    } else if progress >= 1.0 {
-        let paint = Paint {
-            a: sung,
-            b: sung,
-            sweep: [0.0, 0.0],
-            use_sweep: false,
-            blur: 0.0,
-        };
-        (paint, None)
-    } else {
-        let (b0, b1) = anim::apple_sweep_bounds(x0, x1, feather_px, progress);
-        let paint = Paint {
-            a: unsung,
-            b: sung,
-            sweep: [b0, b1],
-            use_sweep: true,
-            blur: 0.0,
-        };
-        (paint, Some((b0, b1)))
-    }
-}
-
-/// Transform of one letter of a held (emphasized) word: scale and push around
-/// the letter, plus the combined float lift (all in em converted to pixels).
-fn apple_char_transform(
-    gx: f32,
-    gy: f32,
-    gw: f32,
-    gh: f32,
-    font_px: f32,
-    c: anim::AppleChar,
-) -> Transform {
-    Transform {
-        x_scale: c.scale,
-        y_scale: c.scale,
-        pivot_x: gx + gw * 0.5,
-        pivot_y: gy + gh,
-        dx: c.dx_em * font_px,
-        lift_y: -(c.lift_em + c.float_em) * font_px,
-    }
-}
-
-/// Transform of a normal (non-emphasized) word: a pure upward float.
-fn apple_float_transform(
-    gx: f32,
-    gy: f32,
-    gw: f32,
-    gh: f32,
-    font_px: f32,
-    lift_em: f32,
-) -> Transform {
-    Transform {
-        x_scale: 1.0,
-        y_scale: 1.0,
-        pivot_x: gx + gw * 0.5,
-        pivot_y: gy + gh,
-        dx: 0.0,
-        lift_y: -lift_em * font_px,
-    }
-}
-
 /// Push the outline copies of one glyph into the under layer (drawn before
 /// the glows and the glyphs).
 fn push_outline(
@@ -466,34 +380,20 @@ fn find_span<T>(spans: &[(usize, usize, T)], pos: usize) -> Option<usize> {
         .or_else(|| spans.iter().rposition(|(s, _, _)| pos >= *s))
 }
 
-/// Scroll state shared by both animation engines. Better Lyrics uses `prev`
-/// and `anim_start` for its timed row glides; Apple Music uses the spring
-/// (`pos`, `vel`) and the fractional focus position. `animation` resets the
-/// state when the user switches engine.
+/// Scroll state of the Better Lyrics animation: `prev` and `anim_start`
+/// drive the timed row glides from the previous active row.
 #[derive(Clone, Copy, Default)]
 struct ScrollState {
     fingerprint: u64,
-    animation: Option<AnimationStyle>,
     active: Option<usize>,
     last_ms: f32,
     initialized: bool,
-    // Better Lyrics: timed glide from the previous active row.
     prev: Option<usize>,
     anim_start: f32,
-    // Apple Music: spring position/velocity and focus glide.
-    pos: f32,
-    vel: f32,
-    /// Fractional row index of the visual focus. It glides from the old
-    /// active row to the new one over [`anim::APPLE_FOCUS_TRANSITION_MS`], so
-    /// each row's opacity, blur and scale transition smoothly.
-    focus_pos: f32,
-    focus_from: f32,
-    focus_target: f32,
-    focus_start_ms: f32,
 }
 
 /// Which lyric line is active, and which one just stopped being active, so
-/// its highlight can cross-fade out over 400 ms as in Apple Music.
+/// its highlight can fade out over 500 ms.
 #[derive(Clone, Copy, Default)]
 struct HighlightTrack {
     doc_fp: u64,
@@ -694,8 +594,8 @@ impl SceneBuilder {
     }
 
     /// Remaining highlight (`1..0`) of a line that stopped being active:
-    /// 400 ms ease-out in Apple Music, 500 ms ease in Better Lyrics.
-    fn exit_fade(&self, doc_fp: u64, line_idx: usize, t_ms: f32, animation: AnimationStyle) -> f32 {
+    /// 500 ms ease in Better Lyrics.
+    fn exit_fade(&self, doc_fp: u64, line_idx: usize, t_ms: f32) -> f32 {
         let hl = &self.highlight;
         if !hl.valid || hl.doc_fp != doc_fp || hl.prev != Some(line_idx) {
             return 0.0;
@@ -704,10 +604,7 @@ impl SceneBuilder {
             return 0.0;
         }
         let elapsed = t_ms - hl.prev_left_ms;
-        match animation {
-            AnimationStyle::BetterLyrics => anim::fade_out(elapsed),
-            AnimationStyle::AppleMusic => anim::exit_fade(elapsed),
-        }
+        anim::fade_out(elapsed)
     }
 
     /// Build one frame. Retries once if the glyph atlas filled up.
@@ -1160,7 +1057,7 @@ impl SceneBuilder {
         let h = height as f32;
         let g = req.opacity.clamp(0.05, 1.0);
         let palette = &req.palette;
-        let focus = FocusConfig::for_animation(req.animation);
+        let focus = FocusConfig::better_lyrics();
         let outline = if req.outline && !req.font_family.is_empty() || req.outline {
             let light_text = palette.unsung.luminance() > 0.45 || palette.accent.luminance() > 0.45;
             let color = if light_text {
@@ -1290,16 +1187,25 @@ impl SceneBuilder {
     // Shared blocks
     // ------------------------------------------------------------------
 
+    /// Attribution required by some sources (Unison, lrc.red) is always
+    /// shown, even when the generic source label is turned off.
     fn credit_text(ctx: &Ctx<'_, '_>) -> Option<String> {
+        let doc = ctx.req.lyrics?;
+        if let Some(c) = ctx.req.credit.or(doc.credit.as_ref()) {
+            return Some(c.text());
+        }
         if !ctx.req.show_credit {
             return None;
         }
-        let doc = ctx.req.lyrics?;
-        if let Some(c) = ctx.req.credit.or(doc.credit.as_ref()) {
-            Some(c.text())
-        } else {
-            Some(format!("Paroles : {}", doc.source_label))
-        }
+        Some(format!("Paroles : {}", doc.source_label))
+    }
+
+    /// True when the credit area must be reserved (required credit or
+    /// generic source label enabled).
+    fn credit_visible(req: &FrameRequest<'_>) -> bool {
+        req.credit.is_some()
+            || req.lyrics.and_then(|d| d.credit.as_ref()).is_some()
+            || req.show_credit
     }
 
     fn draw_credit(
@@ -1531,467 +1437,9 @@ impl SceneBuilder {
     // Lyric line drawing
     // ------------------------------------------------------------------
 
-    /// Bloom and emphasis halo of one glyph on the active line: only the
-    /// already-sung part glows, and a held word adds the per-letter halo.
-    #[allow(clippy::too_many_arguments)]
-    fn push_apple_glow(
-        &mut self,
-        sets: &mut EmitSets,
-        ctx: &Ctx<'_, '_>,
-        spec: &LineSpec<'_>,
-        raw: &RawGlyph,
-        tr: Transform,
-        gx: f32,
-        gw: f32,
-        progress: f32,
-        sweep: Option<(f32, f32)>,
-        emphasis: Option<anim::AppleChar>,
-        alpha_mul: f32,
-    ) {
-        if !spec.draw_glow || spec.is_bg {
-            return;
-        }
-        let coverage = match sweep {
-            Some((b0, b1)) => ((gx + gw * 0.5 - b0) / (b1 - b0).max(1.0)).clamp(0.0, 1.0),
-            None => {
-                if progress >= 1.0 {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-        };
-        if coverage <= 0.01 {
-            return;
-        }
-        let bloom = anim::APPLE_BASE_GLOW_ALPHA * coverage * alpha_mul;
-        let (alpha, sigma_px) = match emphasis {
-            Some(c) if c.glow_alpha > 0.015 => (
-                (bloom * 0.5 + c.glow_alpha * coverage * alpha_mul).min(1.0),
-                (spec.font_px * c.glow_radius_em * 0.5).max(1.0),
-            ),
-            _ => (bloom, (spec.font_px * anim::APPLE_BLOOM_SIGMA_EM).max(1.0)),
-        };
-        if alpha <= 0.015 {
-            return;
-        }
-        if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma_px) {
-            let color = ctx.col(spec.sung, alpha);
-            let paint = Paint {
-                a: color,
-                b: color,
-                sweep: [0.0, 0.0],
-                use_sweep: false,
-                blur: 0.0,
-            };
-            sets.glows.push(quad(raw, &ge, paint, tr, (0.0, 0.0)));
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_line_apple(
-        &mut self,
-        scene: &mut Scene,
-        ctx: &Ctx<'_, '_>,
-        spec: &LineSpec<'_>,
-    ) -> f32 {
-        let shaped = self.shape_text(
-            spec.text,
-            spec.font_px,
-            spec.weight,
-            ctx.family,
-            ctx.lh,
-            spec.max_w,
-            spec.align,
-            spec.x,
-            spec.y,
-        );
-        let height = shaped.height.max(spec.font_px * 1.05);
-        if shaped.glyphs.is_empty() {
-            return height;
-        }
-        let t_ms = spec.t_ms;
-        let t = t_ms as f32;
-        let entries: Vec<Option<AtlasEntry>> = shaped
-            .glyphs
-            .iter()
-            .map(|g| self.ensure_glyph(&g.cache_key))
-            .collect();
-
-        let word_highlight =
-            spec.active && spec.synced && spec.word_level && !spec.words.is_empty();
-        let line_highlight = spec.active && spec.synced && !word_highlight;
-        // The active line fades in while the focus settles on it.
-        let focus_in = if spec.active && !spec.is_bg {
-            spec.focus_opacity.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let alpha_mul = if spec.is_bg { 0.85 } else { 1.0 } * focus_in;
-        let feather_px = spec.font_px * anim::APPLE_WORD_FEATHER_EM;
-
-        let mut sets = EmitSets::default();
-        let outline_alpha = if spec.active {
-            0.6
-        } else {
-            0.6 * spec.focus_opacity
-        };
-        let outline_paint = ctx.outline.as_ref().map(|o| {
-            (
-                Paint {
-                    a: ctx.col(o.color, outline_alpha),
-                    b: ctx.col(o.color, outline_alpha),
-                    sweep: [0.0, 0.0],
-                    use_sweep: false,
-                    blur: 0.0,
-                },
-                o.dist,
-            )
-        });
-
-        if !word_highlight && !line_highlight {
-            // Inactive or plain line: uniform text. A line that just stopped
-            // being active blends from the highlight colour back to the
-            // resting colour over 400 ms.
-            let base_alpha = if spec.active {
-                0.9
-            } else {
-                0.88 * spec.focus_opacity.clamp(0.0, 1.0)
-            } * alpha_mul;
-            let base = ctx.col(spec.unsung, base_alpha);
-            let color = if spec.exit_fade > 0.0 {
-                let sung = ctx.col(spec.sung, spec.focus_opacity.clamp(0.6, 1.0) * alpha_mul);
-                mix_rgba(base, sung, spec.exit_fade)
-            } else {
-                base
-            };
-            let paint = Paint {
-                a: color,
-                b: color,
-                sweep: [0.0, 0.0],
-                use_sweep: false,
-                blur: if spec.active { 0.0 } else { spec.blur },
-            };
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
-                sets.regular
-                    .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
-            }
-        } else if line_highlight {
-            // Line-synced lyrics: the line runs from line_start to line_end.
-            // Each word gets an estimated window from its syllable weight,
-            // then sweeps with the Apple Music feathered edge, floats up and,
-            // when held long enough, gets the per-letter emphasis.
-            let raw_spans = text_word_spans(spec.text);
-            let spans = if raw_spans.is_empty() {
-                vec![(0, spec.text.len())]
-            } else {
-                raw_spans
-            };
-            let spans3: Vec<(usize, usize, usize)> = spans
-                .iter()
-                .enumerate()
-                .map(|(i, (s, e))| (*s, *e, i))
-                .collect();
-            let glyph_word: Vec<Option<usize>> = shaped
-                .glyphs
-                .iter()
-                .map(|g| find_span(&spans3, g.start))
-                .collect();
-            let weights: Vec<f32> = spans
-                .iter()
-                .map(|(s, e)| anim::syllable_weight(&spec.text[*s..*e]))
-                .collect();
-            let windows = anim::apple_line_word_windows(
-                &weights,
-                spec.line_start as f32,
-                spec.line_end as f32,
-            );
-            let word_emph: Vec<Option<anim::AppleEmphasis>> = spans
-                .iter()
-                .enumerate()
-                .map(|(i, (s, e))| {
-                    let (ws, we) = windows
-                        .get(i)
-                        .copied()
-                        .unwrap_or((spec.line_start as f32, spec.line_end as f32));
-                    anim::apple_emphasis_for(&spec.text[*s..*e], ws, we, i + 1 == spans.len())
-                })
-                .collect();
-            let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
-            let mut word_letter_count: HashMap<usize, usize> = HashMap::new();
-            let mut word_letter_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
-            let mut glyph_letter_word: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let Some(widx) = glyph_word[i] else { continue };
-                let x0 = (raw.x + e.left) as f32;
-                let x1 = x0 + e.w as f32;
-                let ent = word_ext
-                    .entry((raw.run, widx))
-                    .or_insert((f32::MAX, f32::MIN));
-                ent.0 = ent.0.min(x0);
-                ent.1 = ent.1.max(x1);
-                let lkey = (widx, raw.run, raw.start);
-                let count = word_letter_count.entry(widx).or_insert(0);
-                glyph_letter_word[i] = Some(*word_letter_map.entry(lkey).or_insert_with(|| {
-                    let idx = *count;
-                    *count += 1;
-                    idx
-                }));
-            }
-            let a_unsung = ctx.col(spec.unsung, anim::APPLE_ACTIVE_UNSUNG_ALPHA * alpha_mul);
-            let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let gx = (raw.x + e.left) as f32;
-                let gy = (raw.y - e.top) as f32;
-                let gw = e.w as f32;
-                let gh = e.h as f32;
-                let Some(widx) = glyph_word[i] else {
-                    let paint = Paint {
-                        a: a_unsung,
-                        b: a_unsung,
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
-                        blur: 0.0,
-                    };
-                    push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
-                    sets.regular
-                        .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
-                    continue;
-                };
-                let (ws, we) = windows
-                    .get(widx)
-                    .copied()
-                    .unwrap_or((spec.line_start as f32, spec.line_end as f32));
-                let (wx0, wx1) = word_ext
-                    .get(&(raw.run, widx))
-                    .copied()
-                    .unwrap_or((gx, gx + gw));
-                let (paint, sweep) = apple_paint(t, ws, we, wx0, wx1, feather_px, a_unsung, b_sung);
-                let letter_idx = glyph_letter_word[i].unwrap_or(0);
-                let letter_count = word_letter_count.get(&widx).copied().unwrap_or(1);
-                let mut emphasis_state = None;
-                let tr = if let Some(ep) = word_emph.get(widx).copied().flatten() {
-                    let cstart = anim::apple_emphasis_char_start(
-                        ws,
-                        ep.duration_ms,
-                        letter_idx,
-                        letter_count,
-                    );
-                    let state = anim::apple_emphasis_char(
-                        t,
-                        cstart,
-                        letter_idx,
-                        letter_count,
-                        ep,
-                        spec.is_bg,
-                    );
-                    emphasis_state = Some(state);
-                    apple_char_transform(gx, gy, gw, gh, spec.font_px, state)
-                } else {
-                    let lift = anim::apple_word_float(t, ws, we);
-                    apple_float_transform(gx, gy, gw, gh, spec.font_px, lift)
-                };
-                push_outline(&mut sets, raw, &e, tr, outline_paint);
-                let progress = anim::apple_sweep_progress(t, ws, we);
-                self.push_apple_glow(
-                    &mut sets,
-                    ctx,
-                    spec,
-                    raw,
-                    tr,
-                    gx,
-                    gw,
-                    progress,
-                    sweep,
-                    emphasis_state,
-                    alpha_mul,
-                );
-                sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
-            }
-        } else {
-            // Word / syllable level (rich sync): each timed part sweeps with
-            // the Apple Music feathered edge; whole words float up and held
-            // words get the per-letter emphasis.
-            let spans = word_spans(spec.words);
-            let spans3: Vec<(usize, usize, usize)> = spans
-                .iter()
-                .enumerate()
-                .map(|(i, (s, e))| (*s, *e, i))
-                .collect();
-            let first_start = spans.first().map(|s| s.0).unwrap_or(0);
-            // (start, end, (start_ms, end_ms)) per timed part of each word.
-            type PartTiming = (usize, usize, (u64, u64));
-            let part_spans_all: Vec<Vec<PartTiming>> = spec
-                .words
-                .iter()
-                .map(|w| {
-                    part_spans(w)
-                        .into_iter()
-                        .map(|(s, e, _, b, e2)| (s, e, (b, e2)))
-                        .collect()
-                })
-                .collect();
-            // Whole-word timing for the float and the emphasis: union of parts.
-            let word_timing: Vec<(f32, f32, Option<anim::AppleEmphasis>)> = spec
-                .words
-                .iter()
-                .enumerate()
-                .map(|(widx, w)| {
-                    let mut ws = w.start_ms;
-                    let mut we = w.end_ms.max(w.start_ms + 1);
-                    if let Some(parts) = part_spans_all.get(widx) {
-                        for (_, _, (b, e2)) in parts {
-                            ws = ws.min(*b);
-                            we = we.max(*e2);
-                        }
-                    }
-                    let wsf = ws as f32;
-                    let wef = we.max(ws + 1) as f32;
-                    let emph =
-                        anim::apple_emphasis_for(&w.text, wsf, wef, widx + 1 == spec.words.len());
-                    (wsf, wef, emph)
-                })
-                .collect();
-            let glyph_word: Vec<Option<usize>> = shaped
-                .glyphs
-                .iter()
-                .map(|g| {
-                    let rel = g.start.saturating_sub(first_start);
-                    find_span(&spans3, rel)
-                })
-                .collect();
-            let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
-            let mut part_ext: HashMap<(usize, usize, usize), (f32, f32)> = HashMap::new();
-            let mut word_letter_count: HashMap<usize, usize> = HashMap::new();
-            let mut word_letter_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
-            let mut glyph_part: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
-            let mut glyph_letter_word: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let Some(widx) = glyph_word[i] else { continue };
-                let x0 = (raw.x + e.left) as f32;
-                let x1 = x0 + e.w as f32;
-                let ent = word_ext
-                    .entry((raw.run, widx))
-                    .or_insert((f32::MAX, f32::MIN));
-                ent.0 = ent.0.min(x0);
-                ent.1 = ent.1.max(x1);
-                let wstart = spans[widx].0;
-                let rel = raw.start.saturating_sub(wstart);
-                let pidx = find_span(&part_spans_all[widx], rel).unwrap_or(0);
-                glyph_part[i] = Some(pidx);
-                let ent = part_ext
-                    .entry((raw.run, widx, pidx))
-                    .or_insert((f32::MAX, f32::MIN));
-                ent.0 = ent.0.min(x0);
-                ent.1 = ent.1.max(x1);
-                let wkey = (widx, raw.run, raw.start);
-                let wcount = word_letter_count.entry(widx).or_insert(0);
-                glyph_letter_word[i] = Some(*word_letter_map.entry(wkey).or_insert_with(|| {
-                    let idx = *wcount;
-                    *wcount += 1;
-                    idx
-                }));
-            }
-            let a_unsung = ctx.col(spec.unsung, anim::APPLE_ACTIVE_UNSUNG_ALPHA * alpha_mul);
-            let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let gx = (raw.x + e.left) as f32;
-                let gy = (raw.y - e.top) as f32;
-                let gw = e.w as f32;
-                let gh = e.h as f32;
-                let (Some(widx), Some(pidx)) = (glyph_word[i], glyph_part[i]) else {
-                    let paint = Paint {
-                        a: a_unsung,
-                        b: a_unsung,
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
-                        blur: 0.0,
-                    };
-                    push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
-                    sets.regular
-                        .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
-                    continue;
-                };
-                let w = &spec.words[widx];
-                let (pstart, pend) = part_spans_all[widx]
-                    .get(pidx)
-                    .map(|(_, _, (b, e2))| (*b, *e2))
-                    .unwrap_or((w.start_ms, w.end_ms));
-                let pstart_f = pstart as f32;
-                let pend_f = pend as f32;
-                let (ax0, ax1) = part_ext
-                    .get(&(raw.run, widx, pidx))
-                    .copied()
-                    .unwrap_or((gx, gx + gw));
-                let (paint, sweep) =
-                    apple_paint(t, pstart_f, pend_f, ax0, ax1, feather_px, a_unsung, b_sung);
-                let (wstart_f, wend_f, emph) = word_timing[widx];
-                let letter_idx = glyph_letter_word[i].unwrap_or(0);
-                let letter_count = word_letter_count.get(&widx).copied().unwrap_or(1);
-                let mut emphasis_state = None;
-                let tr = if let Some(ep) = emph {
-                    let cstart = anim::apple_emphasis_char_start(
-                        wstart_f,
-                        ep.duration_ms,
-                        letter_idx,
-                        letter_count,
-                    );
-                    let state = anim::apple_emphasis_char(
-                        t,
-                        cstart,
-                        letter_idx,
-                        letter_count,
-                        ep,
-                        spec.is_bg,
-                    );
-                    emphasis_state = Some(state);
-                    apple_char_transform(gx, gy, gw, gh, spec.font_px, state)
-                } else {
-                    let lift = anim::apple_word_float(t, wstart_f, wend_f);
-                    apple_float_transform(gx, gy, gw, gh, spec.font_px, lift)
-                };
-                push_outline(&mut sets, raw, &e, tr, outline_paint);
-                let progress = anim::apple_sweep_progress(t, pstart_f, pend_f);
-                self.push_apple_glow(
-                    &mut sets,
-                    ctx,
-                    spec,
-                    raw,
-                    tr,
-                    gx,
-                    gw,
-                    progress,
-                    sweep,
-                    emphasis_state,
-                    alpha_mul,
-                );
-                sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
-            }
-        }
-
-        if (spec.line_scale - 1.0).abs() > 0.0005 {
-            let cx = spec.x + shaped.width * 0.5;
-            let cy = spec.y + height * 0.5;
-            scale_quads(&mut sets.under, spec.line_scale, cx, cy);
-            scale_quads(&mut sets.glows, spec.line_scale, cx, cy);
-            scale_quads(&mut sets.regular, spec.line_scale, cx, cy);
-        }
-        sets.flush(&mut scene.glyphs);
-        height
-    }
-
-    /// Draw one lyric line with the selected animation engine.
+    /// Draw one lyric line with the Better Lyrics animation.
     fn draw_line(&mut self, scene: &mut Scene, ctx: &Ctx<'_, '_>, spec: &LineSpec<'_>) -> f32 {
-        match ctx.req.animation {
-            AnimationStyle::BetterLyrics => self.draw_line_blyrics(scene, ctx, spec),
-            AnimationStyle::AppleMusic => self.draw_line_apple(scene, ctx, spec),
-        }
+        self.draw_line_blyrics(scene, ctx, spec)
     }
 
     /// Better Lyrics default theme: line-synced words fade in one word every
@@ -2501,7 +1949,6 @@ impl SceneBuilder {
                         &next.text,
                         &next.words,
                         next.start_ms,
-                        next.end_ms,
                         area.x,
                         y,
                         area.w,
@@ -2541,7 +1988,6 @@ impl SceneBuilder {
                 &next.text,
                 &next.words,
                 next.start_ms,
-                next.end_ms,
                 area.x,
                 area.y + (area.h - hgt) * 0.5,
                 area.w,
@@ -2593,7 +2039,6 @@ impl SceneBuilder {
             text: &line.text,
             words: &line.words,
             line_start: line.start_ms,
-            line_end: line.end_ms,
             x: area.x,
             y,
             max_w: area.w,
@@ -2626,7 +2071,6 @@ impl SceneBuilder {
                 &line.bg_text,
                 &line.background,
                 line.start_ms,
-                line.end_ms,
                 area.x,
                 y,
                 area.w,
@@ -2648,8 +2092,8 @@ impl SceneBuilder {
             y += gap;
             let n_align = line_align(doc, n, true);
             let n_spec = self.line_spec(
-                ctx, doc, n, &n.text, &n.words, n.start_ms, n.end_ms, area.x, y, area.w, next_size,
-                n_align, false, false, false, 0.58, 0.0, 1.0, t,
+                ctx, doc, n, &n.text, &n.words, n.start_ms, area.x, y, area.w, next_size, n_align,
+                false, false, false, 0.58, 0.0, 1.0, t,
             );
             self.draw_line(scene, ctx, &n_spec);
             y += next_h;
@@ -2662,7 +2106,6 @@ impl SceneBuilder {
                     &n.bg_text,
                     &n.background,
                     n.start_ms,
-                    n.end_ms,
                     area.x,
                     y,
                     area.w,
@@ -2690,7 +2133,6 @@ impl SceneBuilder {
         text: &'a str,
         words: &'a [LyricWord],
         line_start: u64,
-        line_end: u64,
         x: f32,
         y: f32,
         max_w: f32,
@@ -2710,7 +2152,6 @@ impl SceneBuilder {
             text,
             words,
             line_start,
-            line_end,
             x,
             y,
             max_w,
@@ -2831,7 +2272,6 @@ impl SceneBuilder {
                     &line.text,
                     &line.words,
                     line.start_ms,
-                    line.end_ms,
                     area.x,
                     y,
                     area.w,
@@ -2846,8 +2286,7 @@ impl SceneBuilder {
                     t_ms,
                 );
                 if !is_active {
-                    spec.exit_fade =
-                        self.exit_fade(doc_fp, row.line_idx, t_ms as f32, ctx.req.animation);
+                    spec.exit_fade = self.exit_fade(doc_fp, row.line_idx, t_ms as f32);
                 }
                 let h1 = self.draw_line(scene, ctx, &spec);
                 if !line.background.is_empty() && !line.bg_text.is_empty() {
@@ -2859,7 +2298,6 @@ impl SceneBuilder {
                         &line.bg_text,
                         &line.background,
                         line.start_ms,
-                        line.end_ms,
                         area.x,
                         y + h1 - font_px * 0.10,
                         area.w,
@@ -2874,8 +2312,7 @@ impl SceneBuilder {
                         t_ms,
                     );
                     if !is_active {
-                        bg_spec.exit_fade =
-                            self.exit_fade(doc_fp, row.line_idx, t_ms as f32, ctx.req.animation);
+                        bg_spec.exit_fade = self.exit_fade(doc_fp, row.line_idx, t_ms as f32);
                     }
                     self.draw_line(scene, ctx, &bg_spec);
                 }
@@ -2883,8 +2320,7 @@ impl SceneBuilder {
         }
     }
 
-    /// Draw the scrolling lyrics with the selected animation engine. The
-    /// scroll state resets when the engine changes.
+    /// Draw the scrolling lyrics with the Better Lyrics animation.
     #[allow(clippy::too_many_arguments)]
     fn draw_scrolling_lyrics(
         &mut self,
@@ -2899,39 +2335,18 @@ impl SceneBuilder {
         single_center: bool,
         t_ms: u64,
     ) {
-        let style = ctx.req.animation;
-        if self.scroll.animation != Some(style) {
-            self.scroll = ScrollState {
-                animation: Some(style),
-                ..ScrollState::default()
-            };
-        }
-        match style {
-            AnimationStyle::BetterLyrics => self.draw_scrolling_blyrics(
-                scene,
-                ctx,
-                area,
-                doc,
-                rows,
-                font_px,
-                target_frac,
-                active_row,
-                single_center,
-                t_ms,
-            ),
-            AnimationStyle::AppleMusic => self.draw_scrolling_apple(
-                scene,
-                ctx,
-                area,
-                doc,
-                rows,
-                font_px,
-                target_frac,
-                active_row,
-                single_center,
-                t_ms,
-            ),
-        }
+        self.draw_scrolling_blyrics(
+            scene,
+            ctx,
+            area,
+            doc,
+            rows,
+            font_px,
+            target_frac,
+            active_row,
+            single_center,
+            t_ms,
+        );
     }
 
     /// Better Lyrics scrolling: each row glides from its previous position
@@ -2960,13 +2375,11 @@ impl SceneBuilder {
         if !self.scroll.initialized || self.scroll.fingerprint != fp {
             self.scroll = ScrollState {
                 fingerprint: fp,
-                animation: Some(AnimationStyle::BetterLyrics),
                 active: None,
                 prev: None,
                 anim_start: t,
                 last_ms: t,
                 initialized: true,
-                ..ScrollState::default()
             };
         }
         if active_row != self.scroll.active {
@@ -3090,176 +2503,6 @@ impl SceneBuilder {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_scrolling_apple(
-        &mut self,
-        scene: &mut Scene,
-        ctx: &Ctx<'_, '_>,
-        area: Rect,
-        doc: &LyricsDoc,
-        rows: &[RowItem],
-        font_px: f32,
-        target_frac: f32,
-        active_row: Option<usize>,
-        single_center: bool,
-        t_ms: u64,
-    ) {
-        if rows.is_empty() || area.h < 10.0 {
-            return;
-        }
-        let t = t_ms as f32;
-        let fp = doc_fingerprint(doc, rows.len());
-        let mut first_frame = false;
-        if !self.scroll.initialized || self.scroll.fingerprint != fp {
-            self.scroll = ScrollState {
-                fingerprint: fp,
-                animation: Some(AnimationStyle::AppleMusic),
-                active: None,
-                pos: 0.0,
-                vel: 0.0,
-                last_ms: t,
-                initialized: true,
-                ..ScrollState::default()
-            };
-            first_frame = true;
-        }
-        let prev_active = self.scroll.active;
-        let prev_pos = self.scroll.pos;
-        let prev_t = self.scroll.last_ms;
-        let active_lyric = active_row
-            .and_then(|i| rows.get(i))
-            .filter(|r| r.kind == RowKind::Lyric)
-            .map(|r| r.line_idx);
-        self.note_active_line(fp, active_lyric, t);
-
-        let center = active_row.unwrap_or(0).min(rows.len() - 1);
-        let window = 5usize;
-        let to_tops = self.rel_tops(ctx, doc, rows, font_px, area.w, center, window);
-        let center_h = self.row_height(ctx, doc, &rows[center], font_px, area.w);
-        let active_top = area.y + area.h * target_frac - center_h * 0.5;
-
-        // Apple Music scroll: a damped spring carries the whole list so the
-        // active row glides to `target_frac`. A nearby line change keeps the
-        // current position and velocity; a seek or a distant jump snaps.
-        let mut snap = first_frame;
-        let active_changed = active_row != prev_active;
-        if active_changed {
-            let nearby = match (prev_active, active_row) {
-                (Some(p), Some(a)) => {
-                    (a as i32 - p as i32).abs() <= 3 && t >= prev_t - 30.0 && (t - prev_t) < 900.0
-                }
-                _ => false,
-            };
-            if nearby && !first_frame && prev_t > 0.0 {
-                if let Some(p) = prev_active {
-                    let old_tops = self.rel_tops(ctx, doc, rows, font_px, area.w, p, window);
-                    if let Some((_, rel)) = old_tops.iter().find(|(j, _)| *j == center) {
-                        // Keep the new center row where it already is on screen.
-                        self.scroll.pos = prev_pos + *rel;
-                    } else {
-                        snap = true;
-                    }
-                } else {
-                    snap = true;
-                }
-            } else {
-                snap = true;
-            }
-            self.scroll.active = active_row;
-        }
-        if snap {
-            self.scroll.pos = active_top;
-            self.scroll.vel = 0.0;
-        } else {
-            let interlude = active_row
-                .map(|i| rows[i].kind == RowKind::Gap)
-                .unwrap_or(false);
-            let is_end = active_row.map(|i| i + 1 >= rows.len()).unwrap_or(false);
-            let interval = active_row.and_then(|i| {
-                if i > 0 {
-                    Some(rows[i].start_ms.saturating_sub(rows[i - 1].start_ms) as f32)
-                } else {
-                    None
-                }
-            });
-            let params = anim::apple_scroll_spring(interlude, interval, is_end);
-            let dt = (t - prev_t).clamp(0.0, 100.0);
-            if dt > 0.0 {
-                anim::spring_step(
-                    &mut self.scroll.pos,
-                    &mut self.scroll.vel,
-                    active_top,
-                    params,
-                    dt,
-                );
-            }
-        }
-        // A tick with no time progress (paused media clock) leaves the spring
-        // where it is; once time resumes it converges to the target.
-        self.scroll.last_ms = t;
-
-        // Focus transition: when the active line changes, the fractional
-        // focus position glides from the old active row to the new one over
-        // 400 ms, so every row's opacity, blur and scale ease to its new
-        // value while the list scrolls. A seek or first frame snaps.
-        let focus_idx = active_row.map(|i| i as f32).unwrap_or(0.0);
-        if snap {
-            self.scroll.focus_pos = focus_idx;
-            self.scroll.focus_from = focus_idx;
-            self.scroll.focus_target = focus_idx;
-            self.scroll.focus_start_ms = t;
-        } else if active_changed {
-            self.scroll.focus_from = self.scroll.focus_pos;
-            self.scroll.focus_target = focus_idx;
-            self.scroll.focus_start_ms = t;
-        }
-        let focus_progress =
-            ((t - self.scroll.focus_start_ms) / anim::APPLE_FOCUS_TRANSITION_MS).clamp(0.0, 1.0);
-        let focus_eased = ctx.focus.easing.eval(focus_progress);
-        self.scroll.focus_pos = self.scroll.focus_from
-            + (self.scroll.focus_target - self.scroll.focus_from) * focus_eased;
-
-        let active_now = self.scroll.active;
-        let y_center = self.scroll.pos;
-        let mut placed: Vec<(usize, f32)> = Vec::with_capacity(to_tops.len());
-        for (i, rel) in &to_tops {
-            let y = y_center + rel;
-            let rh = self.row_height(ctx, doc, &rows[*i], font_px, area.w);
-            if y + rh < area.y - 4.0 || y > area.y + area.h + 4.0 {
-                continue;
-            }
-            placed.push((*i, y));
-        }
-
-        // Inactive rows first, then the active row on top.
-        for pass_active in [false, true] {
-            for (i, y) in &placed {
-                let is_active = Some(*i) == active_now && active_now.is_some();
-                if is_active != pass_active {
-                    continue;
-                }
-                // Signed distance in rows from the animated focus position:
-                // 0 on the active row, fractional while the focus glides.
-                let dist = *i as f32 - self.scroll.focus_pos;
-                let look = ctx.focus.look(dist, font_px);
-                self.draw_row(
-                    scene,
-                    ctx,
-                    doc,
-                    &rows[*i],
-                    area,
-                    *y,
-                    font_px,
-                    single_center,
-                    look,
-                    is_active,
-                    fp,
-                    t_ms,
-                );
-            }
-        }
-    }
-
     // ------------------------------------------------------------------
     // Scroll style
     // ------------------------------------------------------------------
@@ -3280,13 +2523,13 @@ impl SceneBuilder {
 
         let header_h = self.draw_track_header(scene, ctx, content, base);
         let footer_size = (base * 0.26).clamp(11.0 * s, 15.0 * s);
-        let footer_h = if req.show_credit && req.lyrics.is_some() {
+        let footer_h = if Self::credit_visible(req) && req.lyrics.is_some() {
             footer_size * 1.2 + 4.0 * s
         } else {
             0.0
         };
         let credit_y = content.y + content.h - footer_h + 4.0 * s;
-        if req.show_credit && req.lyrics.is_some() {
+        if Self::credit_visible(req) && req.lyrics.is_some() {
             self.draw_credit(
                 scene,
                 ctx,
@@ -3358,7 +2601,7 @@ impl SceneBuilder {
             doc,
             &rows,
             base,
-            anim::scroll_target(ctx.req.animation),
+            anim::SCROLL_TARGET,
             active_row,
             true,
             t,
@@ -3447,12 +2690,12 @@ impl SceneBuilder {
         y += 8.0 * s;
 
         let footer_size = (base * 0.25).clamp(11.0 * s, 14.0 * s);
-        let footer_h = if req.show_credit && req.lyrics.is_some() {
+        let footer_h = if Self::credit_visible(req) && req.lyrics.is_some() {
             footer_size * 1.25 + 3.0 * s
         } else {
             0.0
         };
-        if req.show_credit && req.lyrics.is_some() {
+        if Self::credit_visible(req) && req.lyrics.is_some() {
             self.draw_credit(
                 scene,
                 ctx,
@@ -3540,7 +2783,6 @@ struct LineSpec<'a> {
     text: &'a str,
     words: &'a [LyricWord],
     line_start: u64,
-    line_end: u64,
     x: f32,
     y: f32,
     max_w: f32,
@@ -3584,7 +2826,7 @@ mod tests {
     use overlayrics_core::palette::Palette;
 
     fn frame<'a>(style: Style) -> FrameRequest<'a> {
-        let mut r = FrameRequest::new(760, 440, 1.0, style, Palette::dark());
+        let mut r = FrameRequest::new(760, 440, 1.0, style, Palette::better_lyrics());
         r.time_ms = 0;
         r
     }
@@ -3757,54 +2999,10 @@ mod tests {
     }
 
     #[test]
-    fn apple_animation_sweeps_words_and_line_synced_text() {
-        // Word-level line with a held word ("Hold", 2.3 s -> emphasis) and a
-        // line-synced line (one whole-line word, timings estimated from the
-        // syllable weight). Without a system font no glyph is shaped, so the
-        // glyph assertions only run when a font is available.
-        let mut doc = synced_doc();
-        doc.lines[0].words = vec![word("Hold", 1000, 3300), word("on", 3300, 4200)];
-        doc.lines[0].background = Vec::new();
-        doc.lines[0].bg_text = String::new();
-        doc.lines[1].start_ms = 4600;
-        doc.lines[1].end_ms = 7000;
-        doc.lines[1].words = vec![word("Second line", 4600, 7000)];
-        doc.refresh_derived();
-        doc.sync = SyncLevel::Word;
-        let mut line_doc = doc.clone();
-        line_doc.sync = SyncLevel::Line;
-        line_doc.lines[0].words[0].parts.clear();
-        line_doc.lines[0].words[1].parts.clear();
-        line_doc.lines[1].words[0].parts.clear();
-        for doc in [&doc, &line_doc] {
-            for style in [Style::Karaoke, Style::Scroll, Style::Panel] {
-                let mut req = frame(style);
-                req.animation = AnimationStyle::AppleMusic;
-                req.lyrics = Some(doc);
-                let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
-                let mut saw_glyphs = false;
-                let mut saw_sweep = false;
-                for step in 0..=140u64 {
-                    req.time_ms = 900 + step * 40;
-                    let scene = builder.build(&req, 920, 440).unwrap();
-                    if !scene.glyphs.is_empty() {
-                        saw_glyphs = true;
-                    }
-                    if scene.glyphs.iter().any(|g| g.use_sweep) {
-                        saw_sweep = true;
-                    }
-                }
-                if saw_glyphs {
-                    assert!(saw_sweep, "style {style:?}: Apple Music sweep expected");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn frame_defaults_to_better_lyrics_animation() {
+    fn frame_defaults_match_better_lyrics_look() {
         let req = frame(Style::Scroll);
-        assert_eq!(req.animation, AnimationStyle::BetterLyrics);
+        assert_eq!(req.palette, Palette::better_lyrics());
+        assert_eq!(req.palette.sung.to_hex(), "#ffffff");
         assert!(req.background);
         assert_eq!(req.font_size, 44.0);
         assert_eq!(req.background_opacity, 0.42);
@@ -3812,10 +3010,10 @@ mod tests {
 
     #[test]
     fn better_lyrics_animation_sweeps_words_and_animates_line_synced_text() {
-        // Default preset: line-synced words fade in word by word (no sweep),
-        // word-level parts use the Better Lyrics sweep and halo. Assert the
-        // glyphs exist for both kinds of timings, and the sweep appears for
-        // word-level timings only, for all three styles.
+        // Line-synced words fade in word by word (no sweep); word-level parts
+        // use the Better Lyrics sweep and halo. Assert the glyphs exist for
+        // both kinds of timings, and the sweep appears for word-level timings
+        // only, for all three styles.
         let mut word_doc = synced_doc();
         word_doc.lines[0].words = vec![word("Hold", 1000, 3300), word("on", 3300, 4200)];
         word_doc.lines[0].background = Vec::new();
@@ -3835,7 +3033,6 @@ mod tests {
         for (level, doc, expect_sweep) in [("line", &line_doc, false), ("word", &word_doc, true)] {
             for style in [Style::Karaoke, Style::Scroll, Style::Panel] {
                 let mut req = frame(style);
-                assert_eq!(req.animation, AnimationStyle::BetterLyrics);
                 req.lyrics = Some(doc);
                 let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
                 let mut saw_glyphs = false;
@@ -3861,23 +3058,37 @@ mod tests {
     }
 
     #[test]
-    fn every_style_and_animation_builds_without_panicking() {
+    fn every_style_builds_over_the_whole_song() {
         let doc = synced_doc();
         for style in [Style::Karaoke, Style::Scroll, Style::Panel] {
-            for animation in AnimationStyle::ALL {
-                let mut req = frame(style);
-                req.animation = animation;
-                req.lyrics = Some(&doc);
-                let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
-                // Play through the whole song, including the transition to
-                // the next line and the held instrumental gap.
-                for t in (0..=12_000u64).step_by(60) {
-                    req.time_ms = t;
-                    let scene = builder.build(&req, 760, 440).unwrap();
-                    let _ = scene.glyphs.len() + scene.shapes.len();
-                }
+            let mut req = frame(style);
+            req.lyrics = Some(&doc);
+            let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+            // Play through the whole song, including the transition to
+            // the next line and the held instrumental gap.
+            for t in (0..=12_000u64).step_by(60) {
+                req.time_ms = t;
+                let scene = builder.build(&req, 760, 440).unwrap();
+                let _ = scene.glyphs.len() + scene.shapes.len();
             }
         }
+    }
+
+    #[test]
+    fn required_source_credit_stays_visible() {
+        // A document with a credit (Unison, lrc.red, YouLyPlus) keeps its
+        // credit even when the generic source label is turned off.
+        let doc = synced_doc();
+        let mut req = frame(Style::Karaoke);
+        req.lyrics = Some(&doc);
+        req.show_credit = false;
+        assert!(SceneBuilder::credit_visible(&req));
+        let mut plain = doc.clone();
+        plain.credit = None;
+        req.lyrics = Some(&plain);
+        assert!(!SceneBuilder::credit_visible(&req));
+        req.show_credit = true;
+        assert!(SceneBuilder::credit_visible(&req));
     }
 
     #[test]

@@ -12,17 +12,15 @@ Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE).
 
 ## Aperçus
 
-![Style Défilement : paroles en surimpression au bas d'un bureau KDE Plasma 6, animation Better Lyrics par défaut](docs/assets/overlay-defilement.png)
+![Style Défilement : paroles blanches en surimpression au bas d'un bureau KDE Plasma 6, animation Better Lyrics](docs/assets/overlay-defilement.png)
 
 | Panneau latéral | Réglages — onglet Apparence (préréglages) |
 | --- | --- |
-| ![Style Panneau latéral : pochette, titre, artiste et paroles](docs/assets/panneau-lateral.png) | ![Onglet Apparence des réglages : préréglages d'animation, de taille et d'opacité](docs/assets/reglages-apparence.png) |
+| ![Style Panneau latéral : pochette, titre, artiste et paroles blanches](docs/assets/panneau-lateral.png) | ![Onglet Apparence des réglages : préréglages, texte, fond, contour et éléments affichés](docs/assets/reglages-apparence.png) |
 
 | Animation Better Lyrics (par défaut) | Préréglage Minimal (jeu) |
 | --- | --- |
-| ![Animation Better Lyrics : balayage par mot, halo, vague de lettres et lignes voisines atténuées](docs/assets/animation-better-lyrics.png) | ![Préréglage Minimal : petites paroles de 26 px sans fond par-dessus un jeu](docs/assets/preset-minimal.png) |
-
-![Animation style Apple Music (préréglage facultatif) : balayage feutré d'un mot, emphase d'un mot tenu, lignes voisines atténuées et floutées](docs/assets/animation-apple-music.png)
+| ![Animation Better Lyrics : balayage par mot en blanc, halo, vague de lettres et lignes voisines atténuées](docs/assets/animation-better-lyrics.png) | ![Préréglage Minimal : petites paroles blanches de 26 px sans fond par-dessus un jeu](docs/assets/preset-minimal.png) |
 
 | Réglages — onglet Mises à jour |
 | --- |
@@ -41,26 +39,20 @@ Ces images sont des illustrations créées pour le README (maquettes), pas des c
   - **Karaoké** : 1 à 2 lignes, discret.
   - **Défilement** : 3 à 5 lignes qui défilent avec transitions fluides.
   - **Panneau latéral** : pochette, titre, artiste et paroles.
-- **Animation des paroles : Better Lyrics par défaut** (moteur d'origine d'Overlayrics 0.2.0 restauré, aligné sur le thème par défaut de Better Lyrics 3.2.0.3 ; `overlay.animation = "better_lyrics"`) :
+- **Animation des paroles : Better Lyrics** (seul moteur, aligné sur le thème par défaut de Better Lyrics 3.2.0.3). Le texte est toujours blanc, sans extraction de couleur automatique :
   - balayage progressif par mot avec un bord doux (10 % de la transition avant et après), halo bref (50 % d'opacité, au moins 1,2 s) sur les mots tenus, grossissement des notes longues (au moins 1,5 s, × 1,11) ;
   - vague de lettres en cascade sur les mots tenus (soulèvement de 5 % puis retombée à 2 %, léger grossissement), oscillation du mot actif (× 1,025 en largeur, translation de 5 %) ;
   - ligne active à l'échelle 1,0, lignes inactives à 0,95 (transition `ease` de 166 ms au changement de ligne : la nouvelle ligne active grandit de 0,95 à 1,0, l'ancienne revient à 0,95) ; lignes voisines à 90 / 73 / 48 / 25 % d'opacité, flou 0 / 0,4 / 1 px (à l'échelle de la taille de police) ; pour les lignes déjà chantées, l'opacité est remplacée par 0,78 (à une ligne) puis 0,45 (à deux lignes) ;
   - fondu d'entrée de 330 ms, fondu de sortie de 500 ms ; défilement chronométré avec la courbe `cubic-bezier(0.86, 0, 0.2, 1)` (825 ms pour la ligne active, 750 ms + 20 ms par ligne au-dessus, formule logarithmique en dessous), ligne active placée à 37 % de la hauteur en Défilement et 40 % en Panneau latéral ;
   - paroles synchronisées par ligne : la ligne se révèle mot par mot (un mot toutes les 50 ms), chacun en fondu sur 330 ms avec halo, courte oscillation et vague de lettres ;
 - **Préréglages** (onglet **Apparence**, `overlayrics preset`, appliqués immédiatement et enregistrés) :
-  - **Animation** : `better_lyrics` — **Better Lyrics (par défaut)** — et `apple_music` — Apple Music (facultatif), mêmes taille et opacité ;
+  - **Par défaut** : `better_lyrics` — **Better Lyrics (par défaut)** : texte blanc, 44 px, interligne 1,25, opacité 97 %, fond translucide à 42 %, coins arrondis 22 px, contour 1,5 px ; c'est le réglage d'usine ;
   - **Taille** : `size_small` Petit (30 px), `size_normal` Normal (44 px), `size_large` Grand (60 px) ;
   - **Opacité** : `opacity_normal` Normale (overlay 97 %, fond 42 %), `opacity_light` Légère (90 % / 22 %), `opacity_none` Sans fond (100 % / 0 %) ;
-  - **Minimal (jeu)** : `minimal` — paroles de 26 px, interligne 1,15, pas de fond (`background = false`, opacité 0), coins carrés, contour renforcé (2,5 px), sans titre, sans pochette ; crédit et points instrumentaux conservés.
-- **Préréglage Apple Music** (réimplémenté en Rust d'après les descriptions publiques d'Apple et la recréation open source AMLL, `overlay.animation = "apple_music"`) :
-  - balayage progressif par mot avec un bord doux de 0,5 em de la police ; sur la ligne active, les mots pas encore chantés restent à 40 % d'opacité et les mots chantés passent à pleine opacité dans la couleur d'accent (blanc par défaut) ;
-  - chaque mot chanté monte doucement de 0,05 em (`ease-out` sur au moins 1 s) et garde sa hauteur ; un mot tenu (≥ 1 s, 2 à 7 lettres, ou toute longueur en japonais, coréen ou chinois) reçoit l'emphase : chaque lettre s'élève et grossit en cascade (jusqu'à +12 %, légère poussée latérale) avec un halo ; le dernier mot de la ligne est renforcé (× 1,6 pour l'échelle, × 1,5 pour le halo, × 1,2 pour la durée) ;
-  - ligne active à 100 %, lignes voisines de part et d'autre à 60 % d'opacité puis 42, 30, 20, 14 %, flou croissant de 1 à 5 px (mis à l'échelle de la police, plafonné à 6,25 px), échelle 97 % pour les lignes inactives ; à chaque changement de ligne, l'opacité, le flou et l'échelle des lignes glissent vers leur nouvelle valeur en 400 ms et l'ancienne ligne s'éteint en fondu de 400 ms ;
-  - défilement par ressort amorti (masse 0,9, raideur 170 à 220 selon l'intervalle entre les lignes, amortissement 2,2 × √raideur ; ressort lent 90/15 pour les passages instrumentaux et la première ligne ; saut direct sur une recherche ou un grand déplacement ; ligne active alignée à 35 % de la hauteur en Défilement et 40 % en Panneau latéral) ;
-  - paroles synchronisées par ligne (LRC simple) : les instants des mots sont estimés par le nombre de syllabes sur la durée de la ligne, pour obtenir le même balayage ; points animés pendant les passages instrumentaux, duos alignés de part et d'autre, voix de fond et chœurs plus petits.
-- **Sources de paroles modulaires** : Better Lyrics API (clé `X-API-Key` facultative), Unison, LRCLIB. Activation et ordre configurables. Les formats TTML (syllabe, mot, chœurs, duos, ruptures), LRC, LRC enrichi et texte simple sont convertis vers un modèle interne unique. La synchronisation la plus fine n'est retenue que si la durée et l'artiste correspondent ; aucune synchronisation mot à mot n'est inventée pour du texte brut.
+  - **Jeu** : `minimal` — **Minimal (jeu)** : paroles de 26 px, interligne 1,15, pas de fond (`background = false`, opacité 0), coins carrés, contour renforcé (2,5 px), sans titre, sans pochette ; crédit et points instrumentaux conservés.
+- **Sources de paroles modulaires** : Better Lyrics API (clé `X-API-Key` facultative), Unison, LRCLIB, YouLyPlus (LyricsPlus, API KPoe) et lrc.red. Activation et ordre configurables. Les formats TTML (syllabe, mot, chœurs, duos, ruptures), LRC, LRC enrichi, KPoe (YouLyPlus) et texte simple sont convertis vers un modèle interne unique. La synchronisation la plus fine n'est retenue que si la durée et l'artiste correspondent ; aucune synchronisation mot à mot n'est inventée pour du texte brut.
 - **Choix manuel** : recherche sur toutes les sources, candidats avec aperçu, sélection, import d'un fichier `.lrc` ou `.ttml`, option « pas de paroles ». Le choix est mémorisé pour le morceau.
-- **Pochette et couleurs** : pochette du lecteur si elle existe, sinon iTunes Search API puis Cover Art Archive. Palette extraite de la pochette avec contraste garanti (WCAG) sur fond clair ou sombre, ou couleurs personnalisées.
+- **Pochette** : pochette du lecteur si elle existe, sinon iTunes Search API puis Cover Art Archive. Aucune couleur n'est extraite de la pochette : le texte reste blanc (look Better Lyrics) et le fond garde sa teinte sombre fixe.
 - **Contrôle** : icône tray (afficher/masquer, mode édition, choisir les paroles, réglages, quitter), raccourcis globaux par portail XDG `GlobalShortcuts`, sous-commandes CLI à lier soi-même dans KDE, fenêtre de réglages avec aperçu immédiat.
 - **Mode édition** : l'overlay accepte la souris pour le déplacer, le redimensionner (poignée en bas à droite) et changer la taille du texte à la molette. `Échap`, le raccourci ou le menu rendent les clics traversants.
 - **Sobriété** : aucun rendu quand l'overlay est masqué ou à l'arrêt ; rendu cadencé par les frame callbacks et un minuteur armé uniquement pendant la lecture ; cache disque pour les paroles et les pochettes ; tolérance aux pannes réseau, D-Bus, Wayland et GPU.
@@ -102,17 +94,17 @@ sudo install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop /usr/sha
 
 ### Paquet de release
 
-Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.4.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.5.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
 
 ```bash
-git tag v0.4.0 && git push origin v0.4.0   # déclenche la release
+git tag v0.5.0 && git push origin v0.5.0   # déclenche la release
 ```
 
-Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.4.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
+Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.5.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
 
 ```bash
-tar -xzf overlayrics-v0.4.0-x86_64-linux.tar.gz
-cd overlayrics-v0.4.0-x86_64-linux
+tar -xzf overlayrics-v0.5.0-x86_64-linux.tar.gz
+cd overlayrics-v0.5.0-x86_64-linux
 install -Dm755 overlayrics ~/.local/bin/overlayrics
 install -Dm644 io.github.matheotaku4.Overlayrics.desktop ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
 ```
@@ -129,7 +121,7 @@ cd packaging && makepkg -si
 
 ### Démarrage automatique
 
-- Depuis les réglages (onglet **Général**) ou en ligne de commande : `overlayrics autostart on` crée `~/.config/autostart/overlayrics.desktop`.
+- Depuis les réglages (onglet **Overlay**) ou en ligne de commande : `overlayrics autostart on` crée `~/.config/autostart/overlayrics.desktop`.
 - Ou avec le service utilisateur fourni :
 
 ```bash
@@ -169,7 +161,7 @@ Options globales : `--debug` (journal détaillé sur stderr), `--json` (sortie J
 | `overlayrics set-track-offset -100` | Règle le décalage du morceau en ms |
 | `overlayrics reset-track-offset` | Annule le décalage du morceau |
 | `overlayrics style karaoke\|scroll\|panel` | Change de style (`overlayrics style` seul = style suivant) |
-| `overlayrics preset` / `overlayrics preset <nom>` | Liste les préréglages ou applique l'un d'eux (`better_lyrics`, `apple_music`, `size_small`, `size_normal`, `size_large`, `opacity_normal`, `opacity_light`, `opacity_none`, `minimal`) |
+| `overlayrics preset` / `overlayrics preset <nom>` | Liste les préréglages ou applique l'un d'eux (`better_lyrics`, `size_small`, `size_normal`, `size_large`, `opacity_normal`, `opacity_light`, `opacity_none`, `minimal`) |
 | `overlayrics lyrics next` (ou `next`) | Alternative de paroles suivante |
 | `overlayrics search <titre artiste>` | Recherche manuelle sur toutes les sources actives |
 | `overlayrics lyrics import <fichier.lrc\|.ttml>` (ou `import`) | Importe un fichier local pour le morceau en cours |
@@ -179,7 +171,7 @@ Options globales : `--debug` (journal détaillé sur stderr), `--json` (sortie J
 | `overlayrics players` | Liste les lecteurs média détectés |
 | `overlayrics select-player <id>` / `--auto` | Choisit le lecteur prioritaire / revient à l'automatique |
 | `overlayrics diagnostics` | Diagnostic complet en JSON (GPU, Wayland, horloge, cache, raccourcis, mise à jour…) |
-| `overlayrics settings [--tab general\|appearance\|colors\|sources\|shortcuts\|updates\|cache]` | Ouvre les réglages sur un onglet |
+| `overlayrics settings [--tab appearance\|overlay\|lyrics\|shortcuts\|updates\|system]` | Ouvre les réglages sur un onglet |
 | `overlayrics cache stats` / `cache clear` | Statistiques ou vidage du cache de paroles (les choix et décalages sont conservés) |
 | `overlayrics autostart on\|off\|status` | Lancement au démarrage de la session |
 | `overlayrics update --check` | Vérifie la dernière version publiée sur GitHub, sans installer |
@@ -230,28 +222,31 @@ Si l'exécutable est dans un dossier non inscriptible (par exemple `/usr/bin` av
 
 La fenêtre de réglages (`overlayrics settings`) est un processus séparé qui s'abonne au flux IPC du démon : chaque modification est appliquée immédiatement à l'overlay (aperçu instantané).
 
-- **Général** : style, écran (nom de sortie KWin, vide = écran principal), position (préréglages ou personnalisée), marges, taille, police, taille du texte, interligne, opacité, limite d'images par seconde, seuil des points instrumentaux, masquage en pause ou sans paroles, lancement au démarrage, décalage global et par morceau, lecteur média prioritaire.
-- **Apparence** : en tête, boutons **Préréglages** (Animation : Better Lyrics (par défaut), Apple Music ; Taille : Petit, Normal, Grand ; Opacité : Normale, Légère, Sans fond ; Minimal (jeu)) avec l'animation active affichée ; puis fond arrondi et son opacité, rayon des coins, contour du texte et épaisseur, titre et artiste, crédit de la source, points instrumentaux, pochette, police et taille.
-- **Couleurs** : mode automatique (palette de la pochette, contraste garanti) ou personnalisé (accent, texte chanté, texte non chanté, fond, chœurs) avec sélecteurs et codes hexadécimaux.
-- **Sources & paroles** : ordre et activation des fournisseurs, clé API Better Lyrics, recherche manuelle, candidats avec aperçu, choix, alternative suivante, import `.lrc`/`.ttml`, « pas de paroles », oubli du choix manuel.
+- **Apparence** (onglet par défaut) : en tête, boutons **Préréglages** (Par défaut : Better Lyrics ; Taille : Petit, Normal, Grand ; Opacité : Normale, Légère, Sans fond ; Jeu : Minimal) ; puis **Texte** (police, taille, interligne, opacité de l'overlay), **Fond** (fond arrondi, opacité du fond, rayon des coins), **Contour du texte** (activation, épaisseur) et **Éléments affichés** (titre et artiste, source des paroles, points instrumentaux, pochette).
+- **Overlay** : style, écran (nom de sortie KWin, vide = écran principal), position (préréglages ou personnalisée), marges, taille (celle du style ou personnalisée), comportement (masquer en pause ou sans paroles, limite d'images par seconde, seuil des points instrumentaux, lancement au démarrage), synchronisation (décalage global et par morceau) et lecteur média prioritaire.
+- **Paroles** : ordre et activation des cinq sources, clé API Better Lyrics, recherche manuelle, candidats avec aperçu, choix, alternative suivante, import `.lrc`/`.ttml`, « pas de paroles », oubli du choix manuel.
 - **Raccourcis** : activation, déclencheurs, état de liaison renvoyé par le portail.
 - **Mises à jour** : recherche automatique, version installée et dernière version publiée, date de la dernière vérification, message d'état ou d'erreur, boutons `Vérifier maintenant`, `Installer la mise à jour`, `Redémarrer Overlayrics`, lien vers la release et notes de version.
-- **Cache & diagnostic** : statistiques et vidage du cache, version, GPU, état de l'overlay, lecteurs détectés, erreurs éventuelles.
+- **Système** : statistiques et vidage du cache, diagnostic (version, GPU, état de l'overlay, mode édition, lancement au démarrage, statut, position, alerte éventuelle) et lecteurs détectés.
+
+Les couleurs ne se règlent plus : le texte est blanc en permanence (look Better Lyrics).
 
 ---
 
 ## Paroles, sources et crédits
 
-Les fournisseurs sont des modules derrière une interface commune (`crates/core/src/providers`), activables, désactivables et réordonnables. Chaque requête utilise un `User-Agent` identifiable (`Overlayrics/<version> (https://github.com/Matheotaku4/Overlayrics)`), respecte un délai minimal entre requêtes et honore `Retry-After` en cas de `429`.
+Les fournisseurs sont des modules derrière une interface commune (`crates/core/src/providers`), activables, désactivables et réordonnables. Chaque requête utilise un `User-Agent` identifiable (`Overlayrics/<version> (https://github.com/Matheotaku4/Overlayrics)`), respecte un délai minimal entre requêtes et honore `Retry-After` en cas de `429`. Les requêtes lrc.red portent en plus l'en-tête `X-Client-ID` avec l'application, son lien et un contact.
 
 | Ordre par défaut | Source | Clé | Remarques |
 | --- | --- | --- | --- |
 | 1 | **Better Lyrics API** (`api.betterlyrics.org`) | `X-API-Key` facultative | Résultats en cache accessibles sans clé ; une recherche nouvelle peut répondre `401`, la source suivante est alors essayée. L'API n'a pas de point d'entrée de recherche : le choix manuel ne cible que le morceau en cours pour cette source. |
 | 2 | **Unison** (`unison.betterlyrics.org`) | aucune | Base communautaire de Better Lyrics ; recherche par titre et artiste (pas besoin d'identifiant YouTube). Chaque document porte un crédit affiché dans l'overlay. |
 | 3 | **LRCLIB** (`lrclib.net`) | aucune | Recherche par titre, artiste, album et durée ; `get`, `get/{id}`, `search`. |
+| 4 | **YouLyPlus** (LyricsPlus, `lyricsplus.binimum.org` et miroirs) | aucune | API KPoe v2 (`/v2/lyrics/get?title=&artist=&album=&duration=`) : paroles synchronisées mot à mot (jetons de mots et de syllabes) ou par ligne ; recherche par `/v1/songlist/search`. Plusieurs miroirs publics avec bascule automatique et mémorisation du dernier miroir valide. Crédit « Lyrics from YouLyPlus » affiché, avec lien vers le projet. |
+| 5 | **lrc.red** (`lrc.red`) | aucune | Recherche par `/search.json`, fiche `/s/{ISRC}.json`, TTML prioritaire (synchronisation par mot) puis LRC en secours. Crédit « Lyrics from lrc.red » et lien vers la fiche du morceau, toujours affichés. |
 
 - **Choix de la meilleure correspondance** : syllabe > mot > ligne > texte simple, à condition que la durée et l'artiste correspondent. Un texte simple n'est jamais promu en synchronisation mot à mot. Les métadonnées sont nettoyées avant recherche (`(Official Video)`, `feat.`, `Remastered`, `- Topic`, etc.).
-- **Crédit affiché** : la source utilisée est toujours visible (option `show_credit`, activée par défaut). Le crédit Unison (« Lyrics from Unison · submitted by … ») doit rester affiché.
+- **Crédit affiché** : le crédit exigé par Unison, lrc.red et YouLyPlus (« Lyrics from … ») est toujours affiché, même si l'option `show_credit` est décochée ; l'option ne contrôle que le libellé générique des autres sources (LRCLIB, Better Lyrics API, fichier local).
 - **Cache** : les paroles et pochettes sont mises en cache sur disque ; les choix manuels et les décalages par morceau sont mémorisés par clé de morceau (titre, artiste, durée nettoyés).
 
 ---
@@ -292,7 +287,6 @@ y = 600
 margin_x = 36
 margin_y = 72
 font_family = ""             # vide = police système par défaut
-animation = "better_lyrics"  # "better_lyrics" (défaut) | "apple_music"
 font_size = 44.0
 line_height = 1.25
 opacity = 0.97
@@ -307,16 +301,8 @@ show_credit = true
 show_instrumental = true
 show_track_info = true
 
-[colors]
-mode = "auto"                # "auto" | "custom"
-accent = "#ffb4a8"
-sung = "#ffffff"
-unsung = "#f2e9e4"
-background = "#0b0b10"
-backing = "#e8c27a"
-
 [sources]
-order = ["betterlyrics", "unison", "lrclib"]
+order = ["betterlyrics", "unison", "lrclib", "youlyplus", "lrcred"]
 betterlyrics_api_key = ""
 
 [shortcuts]
@@ -346,7 +332,7 @@ Le guide pas à pas (commandes et observations attendues pour l'overlay, les cli
 - **Aucun lecteur détecté** : `overlayrics players` liste ce que voient MPRIS et BlueZ. Pour un téléphone Bluetooth, vérifiez que le profil AVRCP est actif et que BlueZ expose `org.bluez.MediaPlayer1` (`busctl --system tree org.bluez`).
 - **Raccourcis non liés** : le portail GlobalShortcuts doit être disponible sur le bus de session et le fichier `io.github.matheotaku4.Overlayrics.desktop` doit être installé dans `~/.local/share/applications/` ou `/usr/share/applications/` (sans identifiant d'application, le portail répond `An app id is required`). KDE peut demander une confirmation au premier lancement. Les sous-commandes CLI restent disponibles.
 - **Mise à jour** : `overlayrics update --check` affiche le résultat sans rien installer ; `overlayrics diagnostics` contient l'objet `update`. En cas d'erreur réseau ou GitHub, le message exact apparaît dans l'onglet **Mises à jour**. Pour publier une version : monter la version dans `Cargo.toml`, puis pousser le tag `vX.Y.Z` correspondant.
-- **Paroles introuvables ou mauvaise synchronisation** : ouvrez les réglages, onglet **Sources & paroles**, cherchez manuellement, choisissez un autre candidat, importez un fichier ou marquez « pas de paroles ». Ajustez le décalage avec `overlayrics offset ±50`.
+- **Paroles introuvables ou mauvaise synchronisation** : ouvrez les réglages, onglet **Paroles**, cherchez manuellement, choisissez un autre candidat, importez un fichier ou marquez « pas de paroles ». Ajustez le décalage avec `overlayrics offset ±50`.
 
 ---
 
@@ -363,7 +349,7 @@ crates/
 ```
 
 ```bash
-cargo test --workspace                          # 100 tests cœur + 26 tests application + 12 tests rendu
+cargo test --workspace                          # 86 tests cœur + 26 tests application + 12 tests rendu
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo run -p overlayrics -- --help
@@ -377,12 +363,13 @@ Le développement a été réalisé dans une machine virtuelle **sans compositeu
 
 - compilation de tout le workspace en debug et en release ;
 - `cargo clippy --workspace --all-targets -- -D warnings` sans avertissement et `cargo fmt --all --check` propre ;
-- 100 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration et `overlay.animation`, préréglages et alias, cache, palette, fournisseurs avec réponses simulées, protocole IPC dont `SetPreset`, balayage, flottement, emphase, flou, ressorts, constantes et fonctions d'animation Better Lyrics par défaut et Apple Music), 12 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo, balayage Better Lyrics et Apple Music, texte synchronisé par ligne, les trois styles avec les deux animations, préréglage Minimal sans panneau de fond) et 26 tests dans `overlayrics` : 13 tests des raccourcis globaux avec un portail simulé (requêtes et déclencheurs, activations de la session courante, rejet d'une session périmée, échec puis nouvelle tentative après 5 s, flux fermé puis reprise, changement de configuration, arrêt propre), 6 tests Wayland/KDE (choix de l'écran KWin par nom, description ou modèle, marges `wlr-layer-shell` pour les neuf positions, échelle de tampon entière, glisser/redimensionner en mode édition, touche Échap, molette de taille du texte) et 7 tests de mise à jour (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement) ;
-- démarrage réel du démon sans Wayland ni D-Bus : socket IPC, `status`, `watch`, `toggle`, `offset`, `style`, `cache`, `diagnostics`, `autostart`, `update --check`, `quit` et les préréglages (`preset` seul liste les 9 préréglages ; `preset minimal`, `preset apple_music`, `preset better_lyrics` modifient la configuration enregistrée ; `show-config` confirme `background = false`, `font_size = 26.0`, `show_track_info = false` après Minimal ; un nom inconnu est refusé avec le code 1) ont fonctionné, avec des erreurs Wayland, D-Bus et portail journalisées proprement et sans plantage.
+- 86 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration et compatibilité des anciennes clés `animation`/`[colors]`, huit préréglages et alias, cache, palette blanche fixe, fournisseurs avec réponses simulées dont YouLyPlus et lrc.red, protocole IPC dont `SetPreset`, constantes et fonctions d'animation Better Lyrics), 12 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo, balayage Better Lyrics, texte synchronisé par ligne, les trois styles, préréglage Minimal sans panneau de fond, crédit obligatoire toujours visible) et 26 tests dans `overlayrics` : 13 tests des raccourcis globaux avec un portail simulé (requêtes et déclencheurs, activations de la session courante, rejet d'une session périmée, échec puis nouvelle tentative après 5 s, flux fermé puis reprise, changement de configuration, arrêt propre), 6 tests Wayland/KDE (choix de l'écran KWin par nom, description ou modèle, marges `wlr-layer-shell` pour les neuf positions, échelle de tampon entière, glisser/redimensionner en mode édition, touche Échap, molette de taille du texte) et 7 tests de mise à jour (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement) ;
+- démarrage réel du démon sans Wayland ni D-Bus : socket IPC, `status`, `watch`, `toggle`, `offset`, `style`, `cache`, `diagnostics`, `autostart`, `update --check`, `quit` et les préréglages (`preset` seul liste les 8 préréglages en quatre groupes ; `preset minimal` et `preset better_lyrics` modifient la configuration enregistrée ; `preset apple_music` est refusé ; `show-config` confirme `background = false`, `font_size = 26.0`, `show_track_info = false` après Minimal, sans `animation` ni `[colors]` ; un nom inconnu est refusé avec le code 1) ont fonctionné, avec des erreurs Wayland, D-Bus et portail journalisées proprement et sans plantage.
+- les nouveaux fournisseurs ont été vérifiés en réel : lrc.red (recherche, fiche et TTML/LRC) et YouLyPlus via le miroir public `lyricsplus.binimum.org` (paroles KPoe mot à mot et recherche) ont répondu ; le domaine historique `lyricsplus.prjktla.my.id` était hors service et d'autres miroirs indisponibles, d'où la bascule automatique entre miroirs.
 - la chaîne de mise à jour a été exercée en réel : un build de test `0.0.9` a vu la release GitHub `v0.1.0` (« Mise à jour 0.1.0 disponible »), `overlayrics update` a téléchargé l'archive publiée, vérifié `SHA256SUMS`, extrait le binaire et remplacé l'exécutable (le fichier installé répond ensuite `overlayrics 0.1.0`) ; `overlayrics restart` a été vérifié après remplacement de l'exécutable sur disque (le démon relance le nouveau fichier et répond) ; le démon `0.3.0` face à la release `v0.3.0` répond « Overlayrics est à jour (version 0.3.0) » (et `0.2.0` face à `v0.1.0` répondait déjà « Overlayrics est à jour »).
-- les glyphes et leurs animations ont été exercés par des tests de rendu avec une police Noto Sans installée dans le dossier utilisateur : les deux animations (Better Lyrics et Apple Music), pour les paroles synchronisées mot et ligne et les trois styles, produisent le balayage attendu ; le préréglage Minimal ne dessine aucun panneau de fond. L'animation à l'écran elle-même n'a pas pu être regardée.
+- les glyphes et leurs animations ont été exercés par des tests de rendu avec une police Noto Sans installée dans le dossier utilisateur : l'animation Better Lyrics, pour les paroles synchronisées mot et ligne et les trois styles, produit le balayage attendu ; le préréglage Minimal ne dessine aucun panneau de fond. L'animation à l'écran elle-même n'a pas pu être regardée.
 - les raccourcis globaux ont été vérifiés contre un portail simulé (toutes les demandes, activations, reprises après échec ou fermeture, changement de déclencheur) ; le portail réel `xdg-desktop-portal-kde` n'a pas pu être lancé ici.
-- le rendu de l'interface (overlay Wayland, fenêtre de réglages et onglets **Apparence** et **Mises à jour**, animation à l'écran) n'a pas pu être vu dans cette machine : il reste à valider sur la session KDE.
+- le rendu de l'interface (overlay Wayland, fenêtre de réglages et onglets **Apparence**, **Overlay**, **Paroles** et **Mises à jour**, animation à l'écran) n'a pas pu être vu dans cette machine : il reste à valider sur la session KDE.
 
 Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur une session KDE Plasma 6 réelle :
 
@@ -397,12 +384,12 @@ Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur un
 ## Crédits et licence
 
 - **Auteur** : Matheotaku4 (`matheobeucler1@gmail.com`).
-- **Apple Music** : référence visuelle de l'animation des paroles (mot à mot, ligne active mise en avant, lignes suivantes atténuées, défilement fluide). Le guide TTML d'Apple, le brevet US 11,675,563 et la présentation d'Apple Music Sing décrivent le comportement ; Apple ne publie pas les constantes de mouvement.
-- **AMLL** (applemusic-like-lyrics, https://github.com/amll-dev/applemusic-like-lyrics, AGPL-3.0) : recréation open source de l'animation Apple Music consultée comme référence pour les valeurs (bord doux du balayage 0,5 em, mot non chanté à 40 %, flottement 0,05 em, emphase par lettre, ressorts de défilement et de taille de ligne). Les formules sont réimplémentées en Rust dans `crates/core/src/anim.rs` ; aucun code n'est repris.
-- **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0) : fournisseur de paroles (API), base des crédits Unison et référence de l'animation par défaut. Le thème par défaut de Better Lyrics 3.2.0.3 fixe les constantes (balayage, halo, vague de lettres, oscillation, défilement, flou et opacités des lignes voisines) et le moteur d'origine d'Overlayrics 0.2.0 fournit le rendu des paroles ; le modèle de paroles et les formats TTML/LRC suivent son écosystème. Overlayrics est publié sous GPL-3.0 pour respecter cette filiation.
+- **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0)- **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0) : fournisseur de paroles (API), base des crédits Unison et référence de l'animation et du thème blanc par défaut. Le thème par défaut de Better Lyrics 3.2.0.3 fixe les constantes (balayage, halo, vague de lettres, oscillation, défilement, flou, opacités des lignes voisines et texte blanc) et le moteur d'origine d'Overlayrics 0.2.0 fournit le rendu des paroles ; le modèle de paroles et les formats TTML/LRC suivent son écosystème. Overlayrics est publié sous GPL-3.0 pour respecter cette filiation.
 - **Braccato** (MIT) : premier moteur d'animation consulté pour la version 0.2.0.
 - **Better Lyrics API** et **Unison** (base communautaire Better Lyrics) : fournisseurs de paroles ; les crédits Unison sont affichés dans l'overlay.
 - **LRCLIB** (https://lrclib.net) : fournisseur de paroles sans clé.
+- **YouLyPlus / LyricsPlus** (https://github.com/ibratabian17/LyricsPlus) : fournisseur de paroles (API KPoe v2, reformatage des paroles et synchronisation) ; crédit « Lyrics from YouLyPlus » affiché dans l'overlay.
+- **lrc.red** (https://lrc.red) : fournisseur de paroles (recherche par ISRC, TTML et LRC) ; crédit « Lyrics from lrc.red » et lien vers la fiche du morceau affichés dans l'overlay.
 - **iTunes Search API** et **Cover Art Archive** : recherche de pochette lorsque le lecteur n'en fournit pas.
 - Bibliothèques : `wgpu`, `cosmic-text`, `smithay-client-toolkit`, `wayland-client`, `zbus`, `ksni`, `ashpd`, `eframe`/`egui`, `clap`, `reqwest`, `toml`, `tracing`, `image`, `roxmltree`, `calloop`, `pollster`, `bytemuck`, `memmap2`, `dirs`, `futures-util`.
 
