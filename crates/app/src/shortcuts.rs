@@ -48,44 +48,51 @@ fn command_for(id: &str) -> Option<Command> {
     }
 }
 
-/// Bind shortcuts from `cfg` and listen for activations. Returns when a new
-/// configuration arrives on `rebind`.
+fn publish_error(cfg: &ShortcutsConfig, tx: &calloop::channel::Sender<AppEvent>, msg: String) {
+    tracing::warn!("raccourcis globaux : {msg}");
+    let _ = tx.send(AppEvent::ShortcutsUpdated(statuses_from_config(
+        cfg,
+        &[],
+        Some(msg),
+    )));
+}
+
+/// Bind shortcuts from `cfg` and listen for activations. Returns the next
+/// configuration to apply (sent by the daemon when the shortcut settings
+/// change), or `None` when the channel is closed and the task must stop.
+///
+/// The portal session lives as long as this future: dropping it unbinds the
+/// shortcuts, which is what happens when shortcuts are disabled or rebound.
 async fn bind_session(
     cfg: ShortcutsConfig,
     tx: calloop::channel::Sender<AppEvent>,
     rebind: &mut mpsc::UnboundedReceiver<ShortcutsConfig>,
-) {
+) -> Option<ShortcutsConfig> {
     if !cfg.enabled {
         let _ = tx.send(AppEvent::ShortcutsUpdated(statuses_from_config(
             &cfg,
             &[],
             None,
         )));
-        // Wait for a new configuration, then let the caller loop restart binding.
-        let _ = rebind.recv().await;
+        // Stay idle until the settings change again.
+        return rebind.recv().await;
     }
-    let report_error = |tx: &calloop::channel::Sender<AppEvent>, msg: String| {
-        tracing::warn!("raccourcis globaux : {msg}");
-        let _ = tx.send(AppEvent::ShortcutsUpdated(statuses_from_config(
-            &cfg,
-            &[],
-            Some(msg),
-        )));
-    };
     let portal = match GlobalShortcuts::new().await {
         Ok(p) => p,
         Err(e) => {
-            report_error(&tx, format!("portail GlobalShortcuts indisponible ({e})"));
-            wait_for_rebind(rebind).await;
-            return;
+            publish_error(
+                &cfg,
+                &tx,
+                format!("portail GlobalShortcuts indisponible ({e})"),
+            );
+            return rebind.recv().await;
         }
     };
     let session = match portal.create_session(CreateSessionOptions::default()).await {
         Ok(s) => s,
         Err(e) => {
-            report_error(&tx, format!("session de raccourcis refusée ({e})"));
-            wait_for_rebind(rebind).await;
-            return;
+            publish_error(&cfg, &tx, format!("session de raccourcis refusée ({e})"));
+            return rebind.recv().await;
         }
     };
     let mut requests = Vec::new();
@@ -106,15 +113,17 @@ async fn bind_session(
         Ok(request) => match request.response() {
             Ok(b) => b,
             Err(e) => {
-                report_error(&tx, format!("raccourcis refusés ({e})"));
-                wait_for_rebind(rebind).await;
-                return;
+                publish_error(&cfg, &tx, format!("raccourcis refusés ({e})"));
+                return rebind.recv().await;
             }
         },
         Err(e) => {
-            report_error(&tx, format!("liaison des raccourcis impossible ({e})"));
-            wait_for_rebind(rebind).await;
-            return;
+            publish_error(
+                &cfg,
+                &tx,
+                format!("liaison des raccourcis impossible ({e})"),
+            );
+            return rebind.recv().await;
         }
     };
     let bound_list: Vec<(String, String)> = bound
@@ -132,9 +141,8 @@ async fn bind_session(
     let stream = match portal.receive_activated().await {
         Ok(s) => s,
         Err(e) => {
-            report_error(&tx, format!("écoute des raccourcis impossible ({e})"));
-            wait_for_rebind(rebind).await;
-            return;
+            publish_error(&cfg, &tx, format!("écoute des raccourcis impossible ({e})"));
+            return rebind.recv().await;
         }
     };
     let mut stream = Box::pin(stream);
@@ -150,24 +158,21 @@ async fn bind_session(
                     }
                     None => {
                         // Portal restarted or stream closed: wait for a config change to rebind.
-                        wait_for_rebind(rebind).await;
-                        return;
+                        return rebind.recv().await;
                     }
                 }
             }
-            _ = rebind.recv() => {
-                return;
+            new_cfg = rebind.recv() => {
+                // Drop the portal session, then let the caller rebind with the new config.
+                return new_cfg;
             }
         }
     }
 }
 
-async fn wait_for_rebind(rebind: &mut mpsc::UnboundedReceiver<ShortcutsConfig>) {
-    let _ = rebind.recv().await;
-}
-
 /// Own the shortcut portal task. `initial` is the current shortcut config;
-/// any later configuration sent through `rebind` triggers a rebind.
+/// any later configuration sent through `rebind` triggers a rebind, exactly
+/// once per received value (no update is consumed and lost here).
 pub async fn run(
     tx: calloop::channel::Sender<AppEvent>,
     initial: ShortcutsConfig,
@@ -175,21 +180,15 @@ pub async fn run(
 ) {
     let mut current = initial;
     loop {
-        bind_session(current.clone(), tx.clone(), rebind).await;
-        match rebind.try_recv() {
-            Ok(new_cfg) => current = new_cfg,
-            Err(mpsc::error::TryRecvError::Empty) => {
-                // Wait until the daemon sends a new configuration.
-                match rebind.recv().await {
-                    Some(new_cfg) => current = new_cfg,
-                    None => return,
+        match bind_session(current, tx.clone(), rebind).await {
+            Some(next) => {
+                current = next;
+                // Drain extra queued updates, keeping only the last one.
+                while let Ok(newer) = rebind.try_recv() {
+                    current = newer;
                 }
             }
-            Err(mpsc::error::TryRecvError::Disconnected) => return,
-        }
-        // Drain extra queued updates, keeping the last one.
-        while let Ok(new_cfg) = rebind.try_recv() {
-            current = new_cfg;
+            None => return,
         }
     }
 }

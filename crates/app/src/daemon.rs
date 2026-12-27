@@ -554,6 +554,14 @@ impl Daemon {
         let generation = self.fetch_generation;
         let key = self.track_key.clone();
         let cand_key = candidate.key();
+        // Keep the existing candidate list (from a manual search) so that
+        // `LyricsNext` can cycle through the alternatives. When the chosen
+        // candidate comes from the remembered per-track choice, seed the list
+        // with it so the list is never empty.
+        if self.candidates.is_empty() {
+            self.candidates.push(candidate.clone());
+            self.candidates_cycle = 0;
+        }
         let provider = self.provider.clone();
         let tx = self.tx.clone();
         tracing::info!(candidate = %cand_key, "téléchargement du candidat choisi");
@@ -567,7 +575,8 @@ impl Daemon {
                 generation,
                 key,
                 result,
-                candidates: vec![candidate],
+                // Empty: keep the daemon's current candidate list untouched.
+                candidates: Vec::new(),
             });
         });
     }
@@ -679,12 +688,13 @@ impl Daemon {
         }
     }
 
-    fn load_import(&mut self, key: &str, path: &str, remember: bool) {
+    /// Load a local `.lrc`/`.ttml` file. Returns `true` on success.
+    fn load_import(&mut self, key: &str, path: &str, remember: bool) -> bool {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) => {
                 self.lyrics_error = Some(format!("Lecture de {path} impossible : {e}"));
-                return;
+                return false;
             }
         };
         match parse::parse_imported(&content, Some(path)) {
@@ -708,9 +718,11 @@ impl Daemon {
                     self.save_choices();
                     self.manual_choice = Some(format!("Fichier importé : {path}"));
                 }
+                true
             }
             Err(e) => {
                 self.lyrics_error = Some(format!("Import impossible : {e}"));
+                false
             }
         }
     }
@@ -884,16 +896,25 @@ impl Daemon {
                 Reply::ok_data(None, json!({ "offset_ms": self.cfg.overlay.offset_ms }))
             }
             Command::TrackOffset { delta_ms } => {
+                if self.track.is_none() {
+                    return Reply::err(None, "aucun morceau en cours");
+                }
                 let v = self.offsets.add(&self.track_key, delta_ms);
                 self.save_offsets();
                 Reply::ok_data(None, json!({ "track_offset_ms": v }))
             }
             Command::SetTrackOffset { ms } => {
+                if self.track.is_none() {
+                    return Reply::err(None, "aucun morceau en cours");
+                }
                 let v = self.offsets.set(&self.track_key, ms.clamp(-60_000, 60_000));
                 self.save_offsets();
                 Reply::ok_data(None, json!({ "track_offset_ms": v }))
             }
             Command::ResetTrackOffset => {
+                if self.track.is_none() {
+                    return Reply::err(None, "aucun morceau en cours");
+                }
                 self.offsets.reset(&self.track_key);
                 self.save_offsets();
                 Reply::ok_data(None, json!({ "track_offset_ms": 0 }))
@@ -1015,8 +1036,7 @@ impl Daemon {
                     return Reply::err(None, "aucun morceau en cours");
                 }
                 let key = self.track_key.clone();
-                self.load_import(&key, path.trim(), true);
-                if self.lyrics.is_some() {
+                if self.load_import(&key, path.trim(), true) {
                     Reply::ok(None)
                 } else {
                     Reply::err(

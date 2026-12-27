@@ -146,24 +146,32 @@ impl ProviderCtx {
     }
 
     /// Sleep so that two requests to the same provider are at least
-    /// `min_interval_ms` apart. Also enforces a short pause after a 429.
+    /// `min_interval_ms` apart. Also waits for any backoff gate set by a 429.
+    ///
+    /// The gate stores the earliest instant at which the next request may
+    /// start: `throttle` moves it to `now + min_interval`, `backoff` pushes it
+    /// further into the future so the next `throttle` waits for `Retry-After`.
     pub async fn throttle(&self, provider: &'static str, min_interval_ms: u64) {
+        let min = Duration::from_millis(min_interval_ms);
         let mut gates = self.gates.lock().await;
         let now = Instant::now();
-        if let Some(last) = gates.get(provider).copied() {
-            let min = Duration::from_millis(min_interval_ms);
-            let elapsed = now.saturating_duration_since(last);
-            if elapsed < min {
-                tokio::time::sleep(min - elapsed).await;
+        if let Some(gate) = gates.get(provider).copied() {
+            let wait = gate.saturating_duration_since(now);
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
             }
         }
-        gates.insert(provider, Instant::now());
+        gates.insert(provider, Instant::now() + min);
     }
 
-    /// Extend the throttle gate after a rate-limit response.
+    /// Push the throttle gate after a rate-limit response (honors `Retry-After`).
     pub async fn backoff(&self, provider: &'static str, duration: Duration) {
         let mut gates = self.gates.lock().await;
-        gates.insert(provider, Instant::now() + duration);
+        let until = Instant::now() + duration;
+        let entry = gates.entry(provider).or_insert(until);
+        if *entry < until {
+            *entry = until;
+        }
     }
 }
 

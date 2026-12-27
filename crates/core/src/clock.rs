@@ -165,7 +165,12 @@ impl SyncClock {
     pub fn report_position(&mut self, now_ns: u64, position_ms: u64) {
         let reported = position_ms as f64;
         if !self.playing {
-            // While paused the reported position is authoritative.
+            // While paused the reported position is authoritative, except bogus
+            // 0 reports (several players report 0 while paused): keep the frozen
+            // position instead of jumping back to the start of the track.
+            if reported == 0.0 && self.base_ms > 0.0 {
+                return;
+            }
             self.base_ms = reported;
             self.anchor_ns = now_ns;
             self.ramp_ms = 0.0;
@@ -246,6 +251,25 @@ mod tests {
         c.report_position(2000 * MS, 5000);
         assert_eq!(c.raw_ms(2000 * MS), 5000);
         assert_eq!(c.raw_ms(5000 * MS), 5000);
+    }
+
+    #[test]
+    fn paused_zero_report_keeps_frozen_position() {
+        let mut c = SyncClock::new();
+        c.reset_track(0, 0, None, true);
+        c.set_playing(30_000 * MS, false);
+        assert_eq!(c.raw_ms(30_000 * MS), 30_000);
+        // Several players report Position = 0 while paused: ignore it.
+        c.report_position(31_000 * MS, 0);
+        assert_eq!(c.raw_ms(31_000 * MS), 30_000);
+        // A real seek while paused is still honored.
+        c.report_position(32_000 * MS, 12_000);
+        assert_eq!(c.raw_ms(32_000 * MS), 12_000);
+        // Paused at the very beginning, 0 is the real position.
+        let mut d = SyncClock::new();
+        d.reset_track(0, 0, None, false);
+        d.report_position(1000 * MS, 0);
+        assert_eq!(d.raw_ms(1000 * MS), 0);
     }
 
     #[test]

@@ -57,7 +57,11 @@ sudo install -Dm755 target/release/overlayrics /usr/bin/overlayrics
 
 ### Paquet de release
 
-Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.1.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.1.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS`. Pour l'instant, aucun tag n'a été poussé : le workflow n'a donc pas encore tourné sur GitHub (le même build release `--locked` a été vérifié localement) :
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0   # déclenche la release
+```
 
 ```bash
 tar -xzf overlayrics-v0.1.0-x86_64-linux.tar.gz
@@ -282,13 +286,13 @@ crates/
 ```
 
 ```bash
-cargo test --workspace                          # 76 tests cœur + 5 tests rendu
+cargo test --workspace                          # 77 tests cœur + 5 tests rendu
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo run -p overlayrics -- --help
 ```
 
-Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exécute le formatage, Clippy et les tests sur `main` et sur chaque pull request.
+Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exécute le formatage, Clippy et les tests sur `main` et sur chaque pull request. Comme le workflow de release, il n'a pas encore tourné sur GitHub (les mêmes commandes passent localement).
 
 ### État des vérifications
 
@@ -296,7 +300,7 @@ Le développement a été réalisé dans une machine virtuelle **sans compositeu
 
 - compilation de tout le workspace en debug et en release ;
 - `cargo clippy --workspace --all-targets -- -D warnings` sans avertissement et `cargo fmt --all --check` propre ;
-- 76 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration, cache, palette, fournisseurs avec réponses simulées) et 5 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux) ;
+- 77 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration, cache, palette, fournisseurs avec réponses simulées) et 5 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux) ;
 - démarrage réel du démon sans Wayland ni D-Bus : socket IPC, `status`, `watch`, `toggle`, `offset`, `style`, `cache`, `diagnostics`, `autostart` et `quit` ont fonctionné, avec des erreurs Wayland, D-Bus, tray et raccourcis journalisées proprement et sans plantage.
 
 Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur une session KDE Plasma 6 réelle :
