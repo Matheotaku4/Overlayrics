@@ -52,7 +52,7 @@ jobs:
           install -Dm755 target/release/overlayrics "dist/${NAME}/overlayrics"
           install -Dm644 README.md "dist/${NAME}/README.md"
           install -Dm644 LICENSE "dist/${NAME}/LICENSE"
-          install -Dm644 packaging/overlayrics.desktop "dist/${NAME}/overlayrics.desktop"
+          install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop "dist/${NAME}/io.github.matheotaku4.Overlayrics.desktop"
           install -Dm644 packaging/overlayrics.service "dist/${NAME}/overlayrics.service"
           install -Dm644 packaging/PKGBUILD "dist/${NAME}/PKGBUILD"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"

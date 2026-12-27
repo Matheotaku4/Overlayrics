@@ -426,6 +426,20 @@ impl ShortcutsConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Check GitHub for a new release at startup and every 6 hours, then show
+    /// the result in the settings window.
+    pub auto: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { auto: true }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct Config {
@@ -434,6 +448,7 @@ pub struct Config {
     pub colors: ColorsConfig,
     pub sources: SourcesConfig,
     pub shortcuts: ShortcutsConfig,
+    pub update: UpdateConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -581,6 +596,18 @@ mod tests {
         assert_eq!(cfg.general.style, Style::Scroll);
         assert_eq!(cfg.general.fps_limit, 60);
         assert_eq!(cfg.overlay.font_size, 44.0);
+        // Automatic updates are on by default, also for older config files.
+        assert!(cfg.update.auto);
+    }
+
+    #[test]
+    fn update_toggle_roundtrips() {
+        let mut cfg = Config::default();
+        cfg.update.auto = false;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("[update]"), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(!back.update.auto);
     }
 
     #[test]

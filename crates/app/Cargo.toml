@@ -16,6 +16,8 @@ path = "src/main.rs"
 [dependencies]
 overlayrics-core = { path = "../core" }
 overlayrics-render = { path = "../render" }
+reqwest.workspace = true
+flate2 = "1"
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

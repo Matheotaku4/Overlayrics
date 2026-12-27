@@ -2,18 +2,20 @@
 //!
 //! The values come from the Better Lyrics theme reference (`STYLING.md`, the
 //! `MaterialPulse` and `Default` RICS themes) and from the Braccato rendering
-//! engine (`packages/core/src/engine/wordAnimations.ts`, `theme.rs`):
+//! engine (`packages/core/src/engine/wordAnimations.ts`, `animationConfig.ts`,
+//! `letterPlans.ts`, `lineScrollStyle.ts`):
 //!
 //! | Effect | Source value | Use here |
 //! |---|---|---|
 //! | Line focus opacity | `1 0.9 0.73 0.48 0.25` | [`FocusConfig::default`] |
 //! | Line focus blur | `0 0 0 0.4px 1px` | [`FocusConfig::default`] |
-//! | Line scale | resting `0.94`, active `1`, `360ms` transition | [`LINE_REST_SCALE`], [`LINE_SCALE_MS`] |
-//! | Word sweep | `start-from: -0.08`, `feather: 0.08` | [`SWEEP_START`], [`SWEEP_FEATHER`] |
-//! | Word glow | opacity `0.48`, min duration `510ms`, decay `0.8×` word | [`GLOW_OPACITY`] |
-//! | Pulse | attack `180ms`, hold `140ms`, settle `680ms`, `+12.5%` width, `+400` weight | constants below |
-//! | Long note swell | `+11%` scale when the note lasts more than `1500ms` | [`LONG_NOTE_MS`] |
-//! | Scroll | active `980ms`, above `1050ms`, below `1020ms + 55ms/line` | [`scroll_duration_ms`] |
+//! | Line-synced words | one word every `50ms`, highlight fade-in `330ms ease` | [`LINE_SYNCED_WORD_DELAY_MS`], [`HIGHLIGHT_FADE_IN_MS`] |
+//! | Highlight fade-out | `500ms ease` when a line stops being active | [`HIGHLIGHT_FADE_OUT_MS`] |
+//! | Word sweep | lead `0.1` × duration, sweep `1.6` × duration, edge `-0.2 -> 1.4`, feather `0.1` | [`SWIPE_LEAD_RATIO`], [`SWIPE_DURATION_RATIO`] |
+//! | Word glow | opacity `0.5`, duration `max(1200ms, 1.2 × word)`, `ease`, radius `0.8rem` | [`GLOW_OPACITY`], [`GLOW_MIN_MS`] |
+//! | Word wobble | `1s`, peak `+0.05em / scaleX(1.025)` at `12.5%`, rest at `75%` | [`WOBBLE_MS`] |
+//! | Letter wave | `900ms`, `-0.05em` at `40%`, settles at `-0.02em`; long notes `+11%` | [`LETTER_WAVE_MS`], [`LONG_NOTE_SWELL`] |
+//! | Scroll | active `825ms`, above `750ms + 20ms/line`, below `750ms + ln(d+2)×80ms + (d+1)×20ms`, `cubic-bezier(0.86, 0, 0.2, 1)` | [`scroll_duration_ms`] |
 
 /// Easing curves available to the animations.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,12 +29,8 @@ pub enum Easing {
 }
 
 impl Easing {
-    /// Standard material-ish overshoot curve used for line arrival. It
-    /// approximates the `linear(...)` samples of the Material Pulse scroll
-    /// animation (peak around 1.05, settles at 1).
-    pub const SCROLL_ACTIVE: Easing = Easing::CubicBezier(0.22, 1.42, 0.36, 1.0);
-    pub const SCROLL_ABOVE: Easing = Easing::CubicBezier(0.22, 1.30, 0.34, 1.0);
-    pub const SCROLL_BELOW: Easing = Easing::CubicBezier(0.22, 1.0, 0.36, 1.0);
+    /// Better Lyrics default scroll curve (`--blyrics-lyric-scroll-timing-function`).
+    pub const SCROLL_EASE: Easing = Easing::CubicBezier(0.86, 0.0, 0.2, 1.0);
 
     pub fn eval(self, t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
@@ -160,44 +158,63 @@ impl FocusConfig {
     }
 }
 
-pub const LINE_REST_SCALE: f32 = 0.94;
-pub const LINE_ACTIVE_SCALE: f32 = 1.0;
-pub const LINE_SCALE_MS: f32 = 360.0;
-pub const LINE_FADE_OUT_MS: f32 = 450.0;
-/// Fade-in/out time of the active line colour.
-pub const LINE_FADE_IN_MS: f32 = 180.0;
+/// Line-synced lyrics: delay between the highlights of two consecutive words.
+pub const LINE_SYNCED_WORD_DELAY_MS: f32 = 50.0;
+/// Fade-in of a line-synced word's highlight (`0.33s ease`).
+pub const HIGHLIGHT_FADE_IN_MS: f32 = 330.0;
+/// Fade-out of the whole line's highlight when it stops being active (`0.5s ease`).
+pub const HIGHLIGHT_FADE_OUT_MS: f32 = 500.0;
 
-pub const SWEEP_START: f32 = -0.08;
-pub const SWEEP_FEATHER: f32 = 0.08;
-pub const GLOW_OPACITY: f32 = 0.48;
-pub const GLOW_MIN_MS: f32 = 510.0;
-pub const GLOW_DURATION_RATIO: f32 = 0.8;
-pub const GLOW_RADIUS_EM: f32 = 0.65;
+/// Word-level sweep: starts `10%` of the word duration early and lasts `1.6×`.
+pub const SWIPE_LEAD_RATIO: f32 = 0.1;
+pub const SWIPE_DURATION_RATIO: f32 = 1.6;
+/// Sweep edge travel in word widths (start stop), with a `0.1` wide feather.
+pub const SWIPE_START_FROM: f32 = -0.2;
+pub const SWIPE_START_TO: f32 = 1.4;
+pub const SWIPE_FEATHER: f32 = 0.1;
 
-pub const PULSE_ATTACK_MS: f32 = 180.0;
-pub const PULSE_HOLD_MS: f32 = 140.0;
-pub const PULSE_SETTLE_MS: f32 = 680.0;
-pub const PULSE_SCALE: f32 = 0.06;
+pub const GLOW_OPACITY: f32 = 0.5;
+pub const GLOW_MIN_MS: f32 = 1200.0;
+pub const GLOW_DURATION_RATIO: f32 = 1.2;
+/// Halo radius in em: `0.8rem` on the `3rem` lyric font.
+pub const GLOW_RADIUS_EM: f32 = 0.8 / 3.0;
+
+pub const WOBBLE_MS: f32 = 1000.0;
+pub const WOBBLE_PEAK_OFFSET: f32 = 0.125;
+pub const WOBBLE_SETTLE_OFFSET: f32 = 0.75;
+pub const WOBBLE_TRANSLATE_EM: f32 = 0.05;
+pub const WOBBLE_SCALE_X: f32 = 1.025;
+
+pub const LETTER_WAVE_MS: f32 = 900.0;
+pub const LETTER_WAVE_PEAK_OFFSET: f32 = 0.4;
+pub const LETTER_LIFT_EM: f32 = 0.05;
+pub const LETTER_LIFT_SETTLE_EM: f32 = 0.02;
+
+/// A timed part longer than this gets the `+11%` swell on its letters.
 pub const LONG_NOTE_MS: f32 = 1500.0;
 pub const LONG_NOTE_SWELL: f32 = 1.11;
-/// Minimum rise time of the letter wave (ms).
-pub const LETTER_RISE_MIN_MS: f32 = 360.0;
 
-pub const SCROLL_ACTIVE_MS: f32 = 980.0;
-pub const SCROLL_ABOVE_MS: f32 = 1050.0;
-pub const SCROLL_BELOW_MS: f32 = 1020.0;
-pub const SCROLL_BELOW_PER_LINE_MS: f32 = 55.0;
-pub const SCROLL_TARGET: f32 = 0.42;
-pub const SCROLL_OFFSET_MS: f32 = 550.0;
+pub const SCROLL_ACTIVE_MS: f32 = 825.0;
+pub const SCROLL_ABOVE_BASE_MS: f32 = 750.0;
+pub const SCROLL_ABOVE_PER_LINE_MS: f32 = 20.0;
+pub const SCROLL_BELOW_BASE_MS: f32 = 750.0;
+pub const SCROLL_BELOW_LOG_MS: f32 = 80.0;
+pub const SCROLL_BELOW_PER_LINE_MS: f32 = 20.0;
+pub const SCROLL_TARGET: f32 = 0.37;
 
 /// Scroll duration for a line according to its position relative to the lead
 /// line: `active` (the lead), `above` (ahead in the direction of travel) or
-/// `below` (trailing, with +55ms per line).
+/// `below` (trailing, with a logarithmic stagger per line).
 pub fn scroll_duration_ms(role: ScrollRole, distance: f32) -> f32 {
+    let d = distance.abs();
     match role {
         ScrollRole::Active => SCROLL_ACTIVE_MS,
-        ScrollRole::Above => SCROLL_ABOVE_MS,
-        ScrollRole::Below => SCROLL_BELOW_MS + distance.abs().min(4.0) * SCROLL_BELOW_PER_LINE_MS,
+        ScrollRole::Above => SCROLL_ABOVE_BASE_MS + d.min(6.0) * SCROLL_ABOVE_PER_LINE_MS,
+        ScrollRole::Below => {
+            SCROLL_BELOW_BASE_MS
+                + (d + 2.0).ln() * SCROLL_BELOW_LOG_MS
+                + (d + 1.0) * SCROLL_BELOW_PER_LINE_MS
+        }
     }
 }
 
@@ -208,24 +225,47 @@ pub enum ScrollRole {
     Below,
 }
 
-/// Sweep position of a word/syllable at `t_ms`: the two edges of the soft
-/// highlight boundary as fractions of the word width (0 = start, 1 = end).
-/// `start-from: -0.08` and `feather: 0.08` reproduce the Better Lyrics sweep:
-/// at progress 0 the highlight is completely before the word, at progress 1
-/// completely after it.
+/// Sweep position of a timed part at `t_ms`: the two edges of the soft
+/// highlight boundary as fractions of the part width (0 = start, 1 = end).
+/// Better Lyrics starts the sweep `10%` of the part duration early, stretches
+/// it over `1.6×` the duration, and moves the edge from `-0.2` to `1.4` with a
+/// `0.1` feather, so the highlight is complete by the time the part ends.
 pub fn sweep_edges(t_ms: f32, start_ms: f32, end_ms: f32) -> (f32, f32) {
-    let progress = if end_ms <= start_ms {
+    let duration = (end_ms - start_ms).max(0.0);
+    let progress = if duration <= 0.0 {
         if t_ms >= start_ms {
             1.0
         } else {
             0.0
         }
     } else {
-        ((t_ms - start_ms) / (end_ms - start_ms)).clamp(0.0, 1.0)
+        let swipe = duration * SWIPE_DURATION_RATIO;
+        ((t_ms - start_ms + duration * SWIPE_LEAD_RATIO) / swipe).clamp(0.0, 1.0)
     };
-    let start_to = 1.0;
-    let start = SWEEP_START + progress * (start_to - SWEEP_START);
-    (start, start + SWEEP_FEATHER)
+    let start = SWIPE_START_FROM + progress * (SWIPE_START_TO - SWIPE_START_FROM);
+    (start, start + SWIPE_FEATHER)
+}
+
+/// Highlight amount `0..1` of a line-synced word starting at `start_ms`:
+/// a `330ms ease` fade-in.
+pub fn fade_in(t_ms: f32, start_ms: f32) -> f32 {
+    let elapsed = t_ms - start_ms;
+    if elapsed <= 0.0 {
+        return 0.0;
+    }
+    Easing::Ease.eval(elapsed / HIGHLIGHT_FADE_IN_MS)
+}
+
+/// Remaining highlight `1..0` of a line that stopped being active
+/// `elapsed_ms` ago: a `500ms ease` fade-out.
+pub fn fade_out(elapsed_ms: f32) -> f32 {
+    if elapsed_ms <= 0.0 {
+        return 1.0;
+    }
+    if elapsed_ms >= HIGHLIGHT_FADE_OUT_MS {
+        return 0.0;
+    }
+    (1.0 - Easing::Ease.eval(elapsed_ms / HIGHLIGHT_FADE_OUT_MS)).clamp(0.0, 1.0)
 }
 
 /// Highlight progress of a timed part: `0` before, `1` inside, `2` after (not
@@ -247,60 +287,8 @@ pub enum PartState {
     Past,
 }
 
-/// Pulse intensity in `[0, 1]` for a word sung at `t_ms` starting at
-/// `start_ms` for `duration_ms`: attack 180 ms, hold 140 ms, settle 680 ms.
-/// A long note keeps a gentle swell for its whole duration.
-pub fn pulse_intensity(t_ms: f32, start_ms: f32, duration_ms: f32) -> f32 {
-    let elapsed = t_ms - start_ms;
-    if elapsed < 0.0 {
-        return 0.0;
-    }
-    if duration_ms >= LONG_NOTE_MS {
-        // Long note: rise with the highlight, then slow breathing swell.
-        let rise = (elapsed / LETTER_RISE_MIN_MS).clamp(0.0, 1.0);
-        let rise = Easing::EaseInOut.eval(rise);
-        let sustain = 0.85 + 0.15 * (elapsed / 520.0 * std::f32::consts::TAU).sin();
-        return rise * sustain;
-    }
-    let attack_end = PULSE_ATTACK_MS;
-    let hold_end = attack_end + PULSE_HOLD_MS;
-    let settle_end = hold_end + PULSE_SETTLE_MS;
-    if elapsed < attack_end {
-        Easing::EaseInOut.eval(elapsed / attack_end)
-    } else if elapsed < hold_end {
-        1.0
-    } else if elapsed < settle_end {
-        1.0 - Easing::EaseInOut.eval((elapsed - hold_end) / PULSE_SETTLE_MS)
-    } else {
-        0.0
-    }
-}
-
-/// Extra scale of the active word: a resting bump while the word is being
-/// sung plus the pulse. Long notes get the larger `+11%` swell.
-pub fn active_word_scale(t_ms: f32, start_ms: f32, end_ms: f32) -> f32 {
-    let duration = (end_ms - start_ms).max(1.0);
-    let pulse = pulse_intensity(t_ms, start_ms, duration);
-    let base = if duration >= LONG_NOTE_MS {
-        LONG_NOTE_SWELL - 1.0
-    } else {
-        PULSE_SCALE
-    };
-    let active: f32 = if t_ms >= start_ms && t_ms < end_ms {
-        1.0
-    } else {
-        0.0
-    };
-    1.0 + base * active.max(pulse)
-        + if duration < LONG_NOTE_MS {
-            PULSE_SCALE * 0.35 * pulse
-        } else {
-            0.0
-        }
-}
-
-/// Glow opacity of a word at `t_ms`: starts at 0.48 when the word starts and
-/// decays with an ease-out curve over max(510 ms, 0.8 × word duration).
+/// Glow opacity of a part at `t_ms`: starts at [`GLOW_OPACITY`] when the part
+/// starts and decays with an ease curve over `max(1200 ms, 1.2 × duration)`.
 pub fn glow_opacity(t_ms: f32, start_ms: f32, end_ms: f32) -> f32 {
     let elapsed = t_ms - start_ms;
     if elapsed < 0.0 {
@@ -311,14 +299,96 @@ pub fn glow_opacity(t_ms: f32, start_ms: f32, end_ms: f32) -> f32 {
     if elapsed >= glow_duration {
         return 0.0;
     }
-    GLOW_OPACITY * (1.0 - Easing::EaseOut.eval(elapsed / glow_duration))
+    GLOW_OPACITY * (1.0 - Easing::Ease.eval(elapsed / glow_duration))
 }
 
-/// Line-level scale while entering or leaving the active state (`0.94 -> 1`
-/// in 360 ms).
-pub fn line_scale(active_amount: f32) -> f32 {
-    let t = Easing::EaseOut.eval(active_amount.clamp(0.0, 1.0));
-    LINE_REST_SCALE + (LINE_ACTIVE_SCALE - LINE_REST_SCALE) * t
+/// Word wobble: returns the horizontal offset in `em` and the horizontal
+/// scale at `t_ms` for a word whose highlight started at `start_ms`.
+/// Peaks at `+0.05em / scaleX(1.025)` after `12.5%` of a second, returns to
+/// rest by `75%`, then stays still.
+pub fn wobble(t_ms: f32, start_ms: f32) -> (f32, f32) {
+    let elapsed = t_ms - start_ms;
+    if elapsed <= 0.0 || elapsed >= WOBBLE_MS {
+        return (0.0, 1.0);
+    }
+    let p = elapsed / WOBBLE_MS;
+    if p < WOBBLE_PEAK_OFFSET {
+        let k = Easing::EaseInOut.eval(p / WOBBLE_PEAK_OFFSET);
+        (WOBBLE_TRANSLATE_EM * k, 1.0 + (WOBBLE_SCALE_X - 1.0) * k)
+    } else if p < WOBBLE_SETTLE_OFFSET {
+        let k = Easing::Ease
+            .eval((p - WOBBLE_PEAK_OFFSET) / (WOBBLE_SETTLE_OFFSET - WOBBLE_PEAK_OFFSET));
+        let inv = 1.0 - k;
+        (
+            WOBBLE_TRANSLATE_EM * inv,
+            1.0 + (WOBBLE_SCALE_X - 1.0) * inv,
+        )
+    } else {
+        (0.0, 1.0)
+    }
+}
+
+/// Start (ms, may be before `part_start`) and duration of the letter wave of
+/// letter `letter_index` among `letter_count` in a timed part.
+///
+/// Word-level parts: each letter starts when the sweep reaches it, and its
+/// rise lasts `40%` of the wave. Line-synced words: every letter rises
+/// together for `900ms` from the word start.
+pub fn letter_wave_timing(
+    part_start_ms: f32,
+    part_duration_ms: f32,
+    letter_index: usize,
+    letter_count: usize,
+    line_synced: bool,
+) -> (f32, f32) {
+    if line_synced || part_duration_ms <= 0.0 || letter_count == 0 {
+        return (part_start_ms, LETTER_WAVE_MS);
+    }
+    let d = part_duration_ms;
+    let n = letter_count as f32;
+    let idx = letter_index.min(letter_count - 1) as f32;
+    let swipe_duration = d * SWIPE_DURATION_RATIO;
+    let lead = d * SWIPE_LEAD_RATIO;
+    let begin = (d * (idx / n + 0.1)).clamp(0.0, swipe_duration);
+    let finish = (d * ((idx + 1.0) / n + 0.2)).clamp(0.0, swipe_duration);
+    let touched = begin - lead;
+    let lighting = finish - begin;
+    let rise = LETTER_WAVE_MS * LETTER_WAVE_PEAK_OFFSET;
+    if lighting > rise {
+        (part_start_ms + touched, lighting / LETTER_WAVE_PEAK_OFFSET)
+    } else {
+        (part_start_ms + touched + lighting - rise, LETTER_WAVE_MS)
+    }
+}
+
+/// Letter wave at `t_ms` for a wave starting at `start_ms` and lasting
+/// `duration_ms`: returns the lift in `em` (positive = up) and the swell scale.
+/// The letter rises to `-0.05em` at `40%` of the wave, settles to `-0.02em`
+/// and stays raised while the line is active. Long notes (more than
+/// [`LONG_NOTE_MS`]) also swell to `+11%` at the peak.
+pub fn letter_wave(t_ms: f32, start_ms: f32, duration_ms: f32, long_note: bool) -> (f32, f32) {
+    let elapsed = t_ms - start_ms;
+    if elapsed < 0.0 {
+        return (0.0, 1.0);
+    }
+    let p = (elapsed / duration_ms.max(1.0)).clamp(0.0, 1.0);
+    let (lift, swell) = if p < LETTER_WAVE_PEAK_OFFSET {
+        let k = Easing::EaseInOut.eval(p / LETTER_WAVE_PEAK_OFFSET);
+        (LETTER_LIFT_EM * k, k)
+    } else {
+        let k =
+            Easing::EaseOut.eval((p - LETTER_WAVE_PEAK_OFFSET) / (1.0 - LETTER_WAVE_PEAK_OFFSET));
+        (
+            LETTER_LIFT_EM + (LETTER_LIFT_SETTLE_EM - LETTER_LIFT_EM) * k,
+            1.0 - k,
+        )
+    };
+    let scale = if long_note {
+        1.0 + (LONG_NOTE_SWELL - 1.0) * swell
+    } else {
+        1.0
+    };
+    (lift, scale)
 }
 
 /// Position of three animated dots for instrumental passages.
@@ -340,11 +410,6 @@ pub fn focus_side_adjust(before: bool, distance: f32, opacity: f32) -> f32 {
     // Material Pulse: before { opacity: 1 0.78 0.45 0.21 }
     let vals = FocusValues::new(vec![1.0, 0.78, 0.45, 0.21]);
     opacity * vals.at(distance)
-}
-
-/// UI colour mixing helper (straight alpha).
-pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -373,12 +438,17 @@ mod tests {
     }
 
     #[test]
-    fn scroll_curve_overshoots_before_settling() {
-        let peak = (0..=100)
-            .map(|i| Easing::SCROLL_ACTIVE.eval(i as f32 / 100.0))
-            .fold(0.0f32, f32::max);
-        assert!(peak > 1.02 && peak < 1.10, "peak was {peak}");
-        assert!((Easing::SCROLL_ACTIVE.eval(1.0) - 1.0).abs() < 1e-3);
+    fn scroll_curve_is_monotonic_and_reaches_one() {
+        let mut prev = 0.0;
+        for i in 0..=100 {
+            let v = Easing::SCROLL_EASE.eval(i as f32 / 100.0);
+            assert!(v + 1e-4 >= prev);
+            prev = v;
+        }
+        assert!((Easing::SCROLL_EASE.eval(1.0) - 1.0).abs() < 1e-3);
+        // The default curve is a strong ease-in-out: it barely moves at first.
+        assert!(Easing::SCROLL_EASE.eval(0.25) < 0.25);
+        assert!(Easing::SCROLL_EASE.eval(0.5).abs() < 0.55);
     }
 
     #[test]
@@ -406,76 +476,130 @@ mod tests {
     }
 
     #[test]
-    fn sweep_edges_cover_word() {
-        let (a, b) = sweep_edges(0.0, 1000.0, 2000.0);
-        assert!((a - SWEEP_START).abs() < 1e-4);
-        assert!((b - 0.0).abs() < 1e-4);
+    fn sweep_edges_follow_better_lyrics_defaults() {
+        // Progress starts 10% early and runs 1.6x: at the part start the edge
+        // is at -0.1, halfway through at 0.4, and complete after the part ends.
+        let (a, b) = sweep_edges(1000.0, 1000.0, 2000.0);
+        assert!((a + 0.1).abs() < 1e-4, "a={a}");
+        assert!((b - 0.0).abs() < 1e-4, "b={b}");
         let (a, b) = sweep_edges(1500.0, 1000.0, 2000.0);
-        assert!((a - 0.46).abs() < 1e-4, "a={a}");
-        assert!((b - 0.54).abs() < 1e-4, "b={b}");
+        assert!((a - 0.4).abs() < 1e-4, "a={a}");
+        assert!((b - 0.5).abs() < 1e-4, "b={b}");
+        let (a, b) = sweep_edges(2600.0, 1000.0, 2000.0);
+        assert!((a - 1.4).abs() < 1e-4, "a={a}");
+        assert!((b - 1.5).abs() < 1e-4, "b={b}");
+        // Every glyph of the part is lit before the part ends (t = 2000):
+        // the trailing edge of the feather reaches the end of the part.
+        let (_, b) = sweep_edges(2000.0, 1000.0, 2000.0);
+        assert!(b >= 1.0 - 1e-4, "complete at part end: {b}");
         let (a, b) = sweep_edges(2500.0, 1000.0, 2000.0);
-        assert!((a - 1.0).abs() < 1e-4);
-        assert!((b - 1.08).abs() < 1e-4);
-        // Zero-length word: binary state.
-        assert_eq!(sweep_edges(999.0, 1000.0, 1000.0).1, 0.0);
-        assert_eq!(sweep_edges(1000.0, 1000.0, 1000.0).1, 1.08);
+        assert!((a - 1.4).abs() < 1e-4 && (b - 1.5).abs() < 1e-4);
+        // Before the part starts nothing is lit.
+        let (a, _) = sweep_edges(0.0, 1000.0, 2000.0);
+        assert!(a + SWIPE_FEATHER <= 0.0);
+        // Zero-length part: binary state.
+        assert_eq!(sweep_edges(999.0, 1000.0, 1000.0).1, -0.1);
+        assert_eq!(sweep_edges(1000.0, 1000.0, 1000.0).1, 1.5);
     }
 
     #[test]
-    fn pulse_attack_hold_settle() {
-        // 0 at start, full at end of attack, held, decayed at the end.
-        assert!((pulse_intensity(1000.0, 1000.0, 800.0)).abs() < 1e-4);
-        assert!((pulse_intensity(1180.0, 1000.0, 800.0) - 1.0).abs() < 1e-2);
-        assert!((pulse_intensity(1300.0, 1000.0, 800.0) - 1.0).abs() < 1e-4);
-        let mid_settle = pulse_intensity(1320.0 + 340.0, 1000.0, 800.0);
-        assert!(mid_settle > 0.2 && mid_settle < 0.8);
-        assert!(pulse_intensity(2100.0, 1000.0, 800.0).abs() < 1e-4);
+    fn line_synced_fade_in_and_fade_out() {
+        assert_eq!(fade_in(999.0, 1000.0), 0.0);
+        assert!(fade_in(1000.0, 1000.0) < 0.01);
+        // CSS `ease` is steep in the middle: half the time is ~80% opacity.
+        assert!((fade_in(1165.0, 1000.0) - 0.8).abs() < 0.1);
+        assert!(fade_in(1330.0, 1000.0) > 0.99);
+        assert_eq!(fade_in(5000.0, 1000.0), 1.0);
+        // Word starts are 50ms apart.
+        let word_start = 1000.0 + 3.0 * LINE_SYNCED_WORD_DELAY_MS;
+        assert_eq!(word_start, 1150.0);
+        // Fade out runs from 1 to 0 over 500ms.
+        assert_eq!(fade_out(0.0), 1.0);
+        assert!(fade_out(100.0) > 0.5);
+        assert!(fade_out(250.0) > 0.1 && fade_out(250.0) < 0.5);
+        assert_eq!(fade_out(HIGHLIGHT_FADE_OUT_MS), 0.0);
+        assert_eq!(fade_out(2000.0), 0.0);
     }
 
     #[test]
-    fn long_notes_swell_more() {
-        let start = 1000.0;
-        let end = 4000.0;
-        let scale = active_word_scale(2500.0, start, end);
-        assert!(scale > 1.05, "scale={scale}");
-        assert!(scale <= LONG_NOTE_SWELL + 1e-3);
-        let short_scale = active_word_scale(1150.0, 1000.0, 1400.0);
-        assert!(
-            short_scale > 1.02 && short_scale < 1.1,
-            "short={short_scale}"
-        );
-        // Resting word has no bump.
-        assert!((active_word_scale(500.0, 1000.0, 1400.0) - 1.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn glow_decays() {
-        assert!((glow_opacity(1000.0, 1000.0, 1500.0) - GLOW_OPACITY).abs() < 1e-4);
-        assert!(glow_opacity(1400.0, 1000.0, 1500.0) < GLOW_OPACITY);
-        // Short word still glows for at least the minimum duration.
+    fn glow_decays_with_default_duration() {
+        assert!((glow_opacity(1000.0, 1000.0, 1200.0) - GLOW_OPACITY).abs() < 1e-4);
+        assert!(glow_opacity(1400.0, 1000.0, 1200.0) < GLOW_OPACITY);
+        // Short word still glows for at least the minimum duration (1.2 s).
         assert!(glow_opacity(1000.0 + GLOW_MIN_MS - 1.0, 1000.0, 1100.0) > 0.0);
         assert_eq!(
             glow_opacity(1000.0 + GLOW_MIN_MS + 1.0, 1000.0, 1100.0),
             0.0
         );
         assert_eq!(glow_opacity(900.0, 1000.0, 1500.0), 0.0);
+        // A long word keeps its glow for 1.2× its duration.
+        let end = 1000.0 + 2000.0 * 1.2 - 1.0;
+        assert!(glow_opacity(end, 1000.0, 3000.0) > 0.0);
+        assert_eq!(glow_opacity(end + 2.0, 1000.0, 3000.0), 0.0);
     }
 
     #[test]
-    fn line_scale_transitions() {
-        assert!((line_scale(0.0) - LINE_REST_SCALE).abs() < 1e-4);
-        assert!((line_scale(1.0) - 1.0).abs() < 1e-4);
-        assert!(line_scale(0.5) > LINE_REST_SCALE && line_scale(0.5) < 1.0);
+    fn wobble_peaks_early_and_settles() {
+        assert_eq!(wobble(900.0, 1000.0), (0.0, 1.0));
+        let (dx, sx) = wobble(1000.0 + 125.0, 1000.0);
+        assert!((dx - WOBBLE_TRANSLATE_EM).abs() < 1e-3, "dx={dx}");
+        assert!((sx - WOBBLE_SCALE_X).abs() < 1e-3, "sx={sx}");
+        let (dx, sx) = wobble(1000.0 + 750.0, 1000.0);
+        assert!(dx.abs() < 1e-3 && (sx - 1.0).abs() < 1e-3);
+        assert_eq!(wobble(2000.0, 1000.0), (0.0, 1.0));
+        // Between the peak and the settle the word comes back smoothly.
+        let (mid, _) = wobble(1000.0 + 400.0, 1000.0);
+        assert!(mid > 0.0 && mid < WOBBLE_TRANSLATE_EM);
     }
 
     #[test]
-    fn scroll_durations_match_reference() {
-        assert_eq!(scroll_duration_ms(ScrollRole::Active, 0.0), 980.0);
-        assert_eq!(scroll_duration_ms(ScrollRole::Above, 1.0), 1050.0);
-        assert_eq!(scroll_duration_ms(ScrollRole::Below, 0.0), 1020.0);
-        assert_eq!(scroll_duration_ms(ScrollRole::Below, 1.0), 1075.0);
-        assert_eq!(scroll_duration_ms(ScrollRole::Below, 4.0), 1240.0);
-        assert_eq!(scroll_duration_ms(ScrollRole::Below, 9.0), 1240.0);
+    fn letter_wave_lifts_and_settles() {
+        // Line-synced word: all letters rise together over 900ms.
+        let (start, dur) = letter_wave_timing(1000.0, 0.0, 2, 6, true);
+        assert_eq!((start, dur), (1000.0, LETTER_WAVE_MS));
+        let (start, dur) = letter_wave_timing(1000.0, 0.0, 2, 6, false);
+        assert_eq!((start, dur), (1000.0, LETTER_WAVE_MS));
+        // Peak at 40% of the wave, settles 0.02em above the baseline.
+        let (lift, scale) =
+            letter_wave(1000.0 + 0.4 * LETTER_WAVE_MS, 1000.0, LETTER_WAVE_MS, false);
+        assert!((lift - LETTER_LIFT_EM).abs() < 1e-3, "lift={lift}");
+        assert_eq!(scale, 1.0);
+        let (lift, _) = letter_wave(1500.0, 1000.0, LETTER_WAVE_MS, false);
+        assert!(
+            lift > LETTER_LIFT_SETTLE_EM && lift < LETTER_LIFT_EM,
+            "lift={lift}"
+        );
+        let (lift, _) = letter_wave(1000.0 + LETTER_WAVE_MS, 1000.0, LETTER_WAVE_MS, false);
+        assert!((lift - LETTER_LIFT_SETTLE_EM).abs() < 1e-3, "lift={lift}");
+        let (lift, _) = letter_wave(5000.0, 1000.0, LETTER_WAVE_MS, false);
+        assert!((lift - LETTER_LIFT_SETTLE_EM).abs() < 1e-3);
+        assert_eq!(
+            letter_wave(900.0, 1000.0, LETTER_WAVE_MS, false),
+            (0.0, 1.0)
+        );
+        // Long notes swell to +11% at the peak and come back to 1.
+        let (_, scale) = letter_wave(1000.0 + 0.4 * LETTER_WAVE_MS, 1000.0, LETTER_WAVE_MS, true);
+        assert!((scale - LONG_NOTE_SWELL).abs() < 1e-3, "scale={scale}");
+        let (_, scale) = letter_wave(1000.0 + LETTER_WAVE_MS, 1000.0, LETTER_WAVE_MS, true);
+        assert!((scale - 1.0).abs() < 1e-3);
+        // Word-level parts stagger the letters across the part duration.
+        let (first, _) = letter_wave_timing(1000.0, 1000.0, 0, 4, false);
+        let (last, _) = letter_wave_timing(1000.0, 1000.0, 3, 4, false);
+        assert!(first <= 1000.0 + 1.0);
+        assert!(last > first + 500.0, "first={first} last={last}");
+    }
+
+    #[test]
+    fn scroll_durations_match_better_lyrics() {
+        assert_eq!(scroll_duration_ms(ScrollRole::Active, 0.0), 825.0);
+        assert!((scroll_duration_ms(ScrollRole::Above, 1.0) - 770.0).abs() < 1e-3);
+        assert!((scroll_duration_ms(ScrollRole::Above, 6.0) - 870.0).abs() < 1e-3);
+        assert!((scroll_duration_ms(ScrollRole::Above, 9.0) - 870.0).abs() < 1e-3);
+        assert!((scroll_duration_ms(ScrollRole::Below, 0.0) - 825.45).abs() < 0.1);
+        assert!((scroll_duration_ms(ScrollRole::Below, 1.0) - 877.89).abs() < 0.5);
+        assert!(
+            scroll_duration_ms(ScrollRole::Below, 3.0) > scroll_duration_ms(ScrollRole::Below, 1.0)
+        );
     }
 
     #[test]

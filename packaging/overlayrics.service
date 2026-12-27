@@ -8,6 +8,8 @@ Requisite=graphical-session.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/overlayrics run
+# Also restarts after "Redémarrer Overlayrics" / `overlayrics restart` (the
+# daemon exits non-zero on purpose when it runs under systemd).
 Restart=on-failure
 RestartSec=2
 

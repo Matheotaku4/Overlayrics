@@ -73,6 +73,14 @@ pub enum Command {
         enabled: bool,
     },
     Diagnostics,
+    /// Ask GitHub for the latest release (works even when automatic updates
+    /// are off). The result is published in `StateSnapshot::update`.
+    CheckUpdate,
+    /// Download, verify and install the latest known release over the running
+    /// executable. `Command::Restart` is then needed to use it.
+    InstallUpdate,
+    /// Stop the daemon and start a new one with the installed executable.
+    Restart,
     Quit,
 }
 
@@ -183,6 +191,30 @@ pub struct ShortcutStatus {
     pub error: Option<String>,
 }
 
+/// State of the built-in updater (GitHub releases of Overlayrics).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct UpdateStatus {
+    /// Version of the running daemon, without the leading `v`.
+    pub current_version: String,
+    /// Version of the latest published release, when known.
+    pub latest_version: Option<String>,
+    /// Release page URL of the latest release.
+    pub release_url: Option<String>,
+    /// True when the latest release is newer than the running version.
+    pub available: bool,
+    /// True while a check or an installation is running.
+    pub busy: bool,
+    /// A new executable was installed and the daemon must be restarted.
+    pub restart_required: bool,
+    /// Last status or error message, in French.
+    pub message: Option<String>,
+    /// Unix timestamp (seconds) of the last successful check.
+    pub last_check_unix: Option<u64>,
+    /// Release notes of the latest release (shortened).
+    pub notes: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PreviewView {
     pub key: String,
@@ -192,6 +224,7 @@ pub struct PreviewView {
 
 /// Full daemon state, sent to the CLI and the settings window.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct StateSnapshot {
     pub track: Option<TrackView>,
     pub playing: bool,
@@ -216,6 +249,7 @@ pub struct StateSnapshot {
     pub gpu: Option<String>,
     /// Description of the remembered manual choice, when any.
     pub manual_choice: Option<String>,
+    pub update: UpdateStatus,
 }
 
 /// Path of the IPC socket, shared by client and server.
@@ -255,6 +289,39 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let back: Request = serde_json::from_str(&json).unwrap();
         assert!(matches!(back.command, Command::SetConfig { .. }));
+    }
+
+    #[test]
+    fn update_commands_and_status_roundtrip() {
+        for (json, expected) in [
+            ("{\"cmd\":\"check_update\"}", "check"),
+            ("{\"cmd\":\"install_update\"}", "install"),
+            ("{\"cmd\":\"restart\"}", "restart"),
+        ] {
+            let req: Request = serde_json::from_str(json).unwrap();
+            match (expected, req.command) {
+                ("check", Command::CheckUpdate) => {}
+                ("install", Command::InstallUpdate) => {}
+                ("restart", Command::Restart) => {}
+                (other, _) => panic!("mauvaise commande pour {json}: {other}"),
+            }
+        }
+        let state = StateSnapshot {
+            update: UpdateStatus {
+                current_version: "0.2.0".into(),
+                latest_version: Some("0.3.0".into()),
+                available: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let back: StateSnapshot =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(back.update.available);
+        assert_eq!(back.update.latest_version.as_deref(), Some("0.3.0"));
+        // Older snapshots without the field still deserialize.
+        let old: StateSnapshot = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.update, UpdateStatus::default());
     }
 
     #[test]

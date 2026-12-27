@@ -1,6 +1,6 @@
 # Maintainer: Matheotaku4 <matheobeucler1@gmail.com>
 pkgname=overlayrics
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Paroles synchronisees en surimpression pour KDE Plasma 6 (Wayland)"
 arch=('x86_64')
@@ -21,7 +21,7 @@ build() {
 package() {
   cd "${srcdir}/Overlayrics-${pkgver}"
   install -Dm755 "${srcdir}/target/release/overlayrics" "${pkgdir}/usr/bin/overlayrics"
-  install -Dm644 packaging/overlayrics.desktop "${pkgdir}/usr/share/applications/overlayrics.desktop"
+  install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop "${pkgdir}/usr/share/applications/io.github.matheotaku4.Overlayrics.desktop"
   install -Dm644 packaging/overlayrics.service "${pkgdir}/usr/lib/systemd/user/overlayrics.service"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"

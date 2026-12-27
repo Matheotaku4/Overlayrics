@@ -795,6 +795,15 @@ impl OverlayState {
                 self.daemon.apply_edit_config(*cfg);
                 self.sync_ui();
             }
+            AppEvent::AutoUpdateCheck => {
+                self.daemon.maybe_auto_check();
+                if !self.daemon.update.busy {
+                    broadcast = false;
+                }
+            }
+            AppEvent::Update(ev) => {
+                self.daemon.on_update_event(ev);
+            }
         }
         if broadcast {
             self.daemon.broadcast();

@@ -9,6 +9,7 @@ mod overlay;
 mod settings;
 mod shortcuts;
 mod tray;
+mod update;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -106,7 +107,7 @@ enum Commands {
     Watch,
     /// Ouvre la fenêtre de réglages (processus séparé)
     Settings {
-        /// Onglet initial : general, appearance, colors, sources, shortcuts, cache
+        /// Onglet initial : general, appearance, colors, sources, shortcuts, updates, cache
         #[arg(long)]
         tab: Option<String>,
     },
@@ -131,6 +132,14 @@ enum Commands {
     Config,
     /// Lancement au démarrage : `on`, `off` ou `status`
     Autostart { value: Option<String> },
+    /// Vérifie les mises à jour ; installe la dernière version publiée
+    Update {
+        /// Vérifie seulement, sans installer
+        #[arg(long)]
+        check: bool,
+    },
+    /// Redémarre le démon (pour utiliser une mise à jour installée)
+    Restart,
     /// Arrête le démon
     Quit,
     /// Affiche la configuration effective (TOML)
@@ -238,14 +247,84 @@ fn print_state_text(state: &StateSnapshot) {
     if let Some(gpu) = &state.gpu {
         println!("  GPU       : {gpu}");
     }
+    let u = &state.update;
+    if u.busy || u.available || u.restart_required || u.message.is_some() {
+        println!(
+            "  mise à jour : {}",
+            u.message.as_deref().unwrap_or("vérification en cours")
+        );
+    }
     if let Some(err) = &state.overlay_error {
         println!("  alerte    : {err}");
     }
 }
 
+fn print_update_status(u: &overlayrics_core::protocol::UpdateStatus) {
+    println!(
+        "Overlayrics {} · dernière version publiée : {}",
+        u.current_version,
+        u.latest_version.as_deref().unwrap_or("inconnue")
+    );
+    if u.busy {
+        println!("Vérification en cours…");
+    }
+    if let Some(msg) = &u.message {
+        println!("{msg}");
+    }
+    if u.available {
+        if let Some(url) = &u.release_url {
+            println!("Page de la version : {url}");
+        }
+    }
+}
+
+/// Poll the daemon until the current update operation finishes.
+fn wait_for_update(timeout: Duration) -> Result<StateSnapshot> {
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let reply = ipc::send(Command::Status)?;
+        if let Some(state) = reply.state {
+            if !state.update.busy {
+                return Ok(*state);
+            }
+        }
+        if start.elapsed() > timeout {
+            bail!("délai dépassé en attendant la mise à jour");
+        }
+    }
+}
+
+fn run_update_cli(check_only: bool, json: bool) -> Result<()> {
+    ipc::send(Command::CheckUpdate)?;
+    let mut state = wait_for_update(Duration::from_secs(45))?;
+    if !check_only && state.update.available && !state.update.restart_required {
+        ipc::send(Command::InstallUpdate)?;
+        state = wait_for_update(Duration::from_secs(180))?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&state.update)?);
+        return Ok(());
+    }
+    print_update_status(&state.update);
+    if state.update.restart_required {
+        println!("Redémarrez le démon pour utiliser la nouvelle version : overlayrics restart");
+    } else if !check_only && state.update.available {
+        println!("Installez la mise à jour avec : overlayrics update");
+    }
+    Ok(())
+}
+
 fn run_client(command: &Commands, json: bool) -> Result<()> {
+    if let Commands::Update { check } = command {
+        return run_update_cli(*check, json);
+    }
     let cmd = match command {
-        Commands::Run | Commands::Settings { .. } | Commands::Watch | Commands::ShowConfig => {
+        Commands::Run
+        | Commands::Settings { .. }
+        | Commands::Watch
+        | Commands::ShowConfig
+        | Commands::Update { .. } => {
             unreachable!()
         }
         Commands::Toggle => Command::Toggle,
@@ -300,6 +379,7 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
             "status" => Command::Status,
             other => bail!("valeur attendue pour autostart : on, off ou status (reçu {other:?})"),
         },
+        Commands::Restart => Command::Restart,
         Commands::Quit => Command::Quit,
     };
     let reply = ipc::send(cmd)?;
@@ -453,6 +533,9 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
                 println!("Cache vidé");
             }
         }
+        Commands::Restart => {
+            println!("Redémarrage du démon…");
+        }
         Commands::Toggle
         | Commands::Show
         | Commands::Hide
@@ -502,7 +585,7 @@ fn watch(json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_daemon() -> Result<()> {
+fn run_daemon(debug: bool) -> Result<()> {
     let paths = Paths::discover();
     let _ = paths.ensure_dirs();
     if ipc::is_running() {
@@ -575,8 +658,22 @@ fn run_daemon() -> Result<()> {
             shortcuts::run(t, initial_shortcuts, &mut shortcuts_rx).await;
         });
     }
+    // Automatic update check: immediately at startup, then every 6 hours.
+    {
+        let t = tx.clone();
+        handle.spawn(async move {
+            let mut interval = tokio::time::interval(update::AUTO_CHECK_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if t.send(AppEvent::AutoUpdateCheck).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     // Keep the runtime alive until the process exits.
-    let _runtime_guard = runtime;
+    let runtime_guard = runtime;
 
     // Calloop sources: IPC/tray/shortcut/media events and the animation timer.
     {
@@ -602,7 +699,32 @@ fn run_daemon() -> Result<()> {
     // before the runtime is dropped.
     std::thread::sleep(Duration::from_millis(120));
     let _ = std::fs::remove_file(&socket);
-    tracing::info!("arrêt du démon");
+    let restart = state.daemon.restart_requested;
+    tracing::info!(restart, "arrêt du démon");
+    drop(runtime_guard);
+    if restart {
+        if std::env::var_os("INVOCATION_ID").is_some() {
+            // Running as a systemd user service: exiting non-zero lets
+            // `Restart=on-failure` start the (possibly updated) executable in
+            // the service cgroup instead of spawning an orphan process.
+            tracing::info!("redémarrage délégué à systemd (Restart=on-failure)");
+            bail!("redémarrage du service demandé");
+        }
+        // Start a fresh daemon from the (possibly updated) executable. The
+        // path was captured at startup: `current_exe()` would end with
+        // " (deleted)" after the updater replaced the file on disk.
+        let exe = state.daemon.exe_path.clone();
+        if exe.as_os_str().is_empty() {
+            bail!("exécutable courant introuvable");
+        }
+        let mut cmd = std::process::Command::new(exe);
+        if debug {
+            cmd.arg("--debug");
+        }
+        cmd.arg("run");
+        cmd.spawn().context("redémarrage du démon impossible")?;
+        tracing::info!("nouveau démon lancé");
+    }
     Ok(())
 }
 
@@ -639,7 +761,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("  overlayrics --help         liste complète des commandes");
             Ok(())
         }
-        Some(Commands::Run) => run_daemon(),
+        Some(Commands::Run) => run_daemon(cli.debug),
         Some(Commands::Settings { tab }) => run_settings(tab.clone()),
         Some(Commands::Watch) => watch(cli.json),
         Some(Commands::ShowConfig) => {

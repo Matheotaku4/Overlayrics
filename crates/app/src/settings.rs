@@ -17,6 +17,7 @@ use overlayrics_core::protocol::{socket_path, Command, Reply, Request, StateSnap
 use overlayrics_core::providers::provider_label;
 
 use crate::ipc;
+use crate::update;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -25,6 +26,7 @@ pub enum Tab {
     Colors,
     Sources,
     Shortcuts,
+    Updates,
     Cache,
 }
 
@@ -36,6 +38,13 @@ impl Tab {
             Some("colors") | Some("couleurs") => Tab::Colors,
             Some("sources") | Some("lyrics") | Some("paroles") => Tab::Sources,
             Some("shortcuts") | Some("raccourcis") => Tab::Shortcuts,
+            Some("updates")
+            | Some("update")
+            | Some("mise à jour")
+            | Some("mises à jour")
+            | Some("mise a jour")
+            | Some("mises a jour")
+            | Some("maj") => Tab::Updates,
             Some("cache") | Some("diagnostics") | Some("diagnostic") => Tab::Cache,
             _ => Tab::General,
         }
@@ -48,19 +57,31 @@ impl Tab {
             Tab::Colors => "Couleurs",
             Tab::Sources => "Sources & paroles",
             Tab::Shortcuts => "Raccourcis",
+            Tab::Updates => "Mises à jour",
             Tab::Cache => "Cache & diagnostic",
         }
     }
 }
 
-const ALL_TABS: [Tab; 6] = [
+const ALL_TABS: [Tab; 7] = [
     Tab::General,
     Tab::Appearance,
     Tab::Colors,
     Tab::Sources,
     Tab::Shortcuts,
+    Tab::Updates,
     Tab::Cache,
 ];
+
+/// Short human age of a Unix timestamp.
+fn format_age(seconds: u64) -> String {
+    match seconds {
+        0..=59 => "à l'instant".to_string(),
+        60..=3599 => format!("il y a {} min", seconds / 60),
+        3600..=86_399 => format!("il y a {} h", seconds / 3600),
+        _ => format!("il y a {} j", seconds / 86_400),
+    }
+}
 
 struct Shared {
     snapshot: Mutex<StateSnapshot>,
@@ -954,6 +975,87 @@ impl SettingsApp {
         }
     }
 
+    fn updates_tab(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.strong("Mises à jour");
+        ui.separator();
+        ui.checkbox(
+            &mut self.config.update.auto,
+            "Rechercher les nouvelles versions automatiquement",
+        );
+        ui.label(RichText::new("La vérification a lieu au démarrage et toutes les 6 heures environ : elle interroge les versions publiées sur GitHub (Matheotaku4/Overlayrics). Rien n'est installé sans ton accord : une version disponible est signalée ici, puis tu choisis « Installer ».").weak());
+        ui.add_space(10.0);
+        let u = self.snapshot.update.clone();
+        egui::Grid::new("update_grid")
+            .num_columns(2)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Version installée");
+                ui.label(&u.current_version);
+                ui.end_row();
+                ui.label("Dernière version publiée");
+                ui.label(u.latest_version.as_deref().unwrap_or("inconnue"));
+                ui.end_row();
+                ui.label("Dernière vérification");
+                ui.label(match u.last_check_unix {
+                    Some(t) => format_age(update::now_unix().saturating_sub(t)),
+                    None => "jamais".to_string(),
+                });
+                ui.end_row();
+            });
+        ui.add_space(8.0);
+        if let Some(msg) = &u.message {
+            let color = if u.available || u.restart_required {
+                Color32::from_rgb(130, 210, 140)
+            } else {
+                ui.visuals().text_color()
+            };
+            ui.colored_label(color, msg);
+        }
+        ui.horizontal(|ui| {
+            let busy = u.busy;
+            if ui
+                .add_enabled(!busy, egui::Button::new("Vérifier maintenant"))
+                .clicked()
+            {
+                self.send(Command::CheckUpdate);
+            }
+            if ui
+                .add_enabled(
+                    !busy && u.available && !u.restart_required,
+                    egui::Button::new("Installer la mise à jour"),
+                )
+                .clicked()
+            {
+                self.send(Command::InstallUpdate);
+            }
+            if ui
+                .add_enabled(
+                    u.restart_required,
+                    egui::Button::new("Redémarrer Overlayrics"),
+                )
+                .clicked()
+            {
+                self.send(Command::Restart);
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        ui.label(RichText::new("L'installation télécharge l'archive x86_64-linux de la version publiée, vérifie son empreinte SHA-256, puis remplace le fichier exécutable courant. Le démon redémarre ensuite pour utiliser la nouvelle version.").weak());
+        if let Some(url) = &u.release_url {
+            ui.hyperlink_to("Page de la version sur GitHub", url);
+        }
+        if let Some(notes) = &u.notes {
+            if !notes.is_empty() {
+                ui.add_space(10.0);
+                ui.strong("Notes de version");
+                ui.separator();
+                ui.label(notes);
+            }
+        }
+    }
+
     fn cache_tab(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.strong("Cache");
@@ -1067,6 +1169,7 @@ impl eframe::App for SettingsApp {
                         Tab::Colors => self.colors_tab(ui),
                         Tab::Sources => self.sources_tab(ui),
                         Tab::Shortcuts => self.shortcuts_tab(ui),
+                        Tab::Updates => self.updates_tab(ui),
                         Tab::Cache => self.cache_tab(ui),
                     }
                     ui.add_space(16.0);

@@ -14,11 +14,14 @@ cd ~/Overlayrics            # adapte le chemin de ton clone
 git pull
 rustc --version             # 1.89 ou plus récent requis
 cargo build --release --locked -p overlayrics
-mkdir -p ~/.local/bin
+mkdir -p ~/.local/bin ~/.local/share/applications
 install -Dm755 target/release/overlayrics ~/.local/bin/overlayrics
+install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
 export PATH="$HOME/.local/bin:$PATH"
 overlayrics --version
 ```
+
+Le fichier `.desktop` est indispensable aux raccourcis globaux : il donne l'identifiant d'application `io.github.matheotaku4.Overlayrics` exigé par le portail KDE (sans lui : `An app id is required`). Si tu avais déjà installé l'ancien `~/.local/share/applications/overlayrics.desktop`, supprime-le.
 
 Vérifie l'environnement de session :
 
@@ -55,7 +58,7 @@ overlayrics diagnostics
   - `calque overlay créé width=920 height=200 x=… y=… scale=…`
   - `rendu GPU prêt : <nom de ta carte>` (ou une erreur explicite `rendu GPU indisponible : …`)
   - `icône de la zone de notification enregistrée` (ou `zone de notification indisponible`)
-  - `raccourcis globaux liés` (ou `raccourcis globaux : portail GlobalShortcuts indisponible …`)
+  - `raccourcis globaux liés` (ou un message clair si le portail est indisponible ; il ne doit plus y avoir `An app id is required`)
 - Écran : un panneau arrondi sombre et translucide, **en bas au centre**, avec :
   - `En attente de musique…`
   - `Lancez une lecture pour afficher les paroles`
@@ -115,8 +118,10 @@ overlayrics status
   - ou `paroles : recherche en cours…`, puis `Aucune source n'a trouvé de paroles…` / une erreur réseau par source.
 - Terminal 1 : `nouveau morceau`, `recherche automatique des paroles`, puis `paroles chargées` et/ou `paroles trouvées dans le cache`, `pochette récupérée`.
 - Écran : l'overlay affiche titre + artiste en en-tête, les paroles se remplacent aux lignes « En attente… ». Pendant la lecture :
-  - si la source est synchronisée mot/syllabe : le texte se remplit progressivement, le mot actif est légèrement agrandi avec un halo ;
-  - si la source est synchronisée ligne : la ligne active s'allume et les autres sont atténuées ;
+  - si la source est synchronisée ligne (LRC simple, comme « Let's Dance ») : la ligne active est affichée en entier, puis chaque mot s'allume l'un après l'autre (un mot toutes les 50 ms), avec un fondu de 330 ms, un halo, une brève vibration et une petite vague de lettres ; les mots déjà allumés restent en couleur, les suivants restent atténués ;
+  - si la source est synchronisée mot/syllabe : le texte se remplit par balayage progressif (départ 10 % avant le mot, durée 1,6 × sa durée), avec un halo, une vibration et une vague de lettres décalée sur chaque lettre ; une note de plus de 1,5 s gonfle de 11 % ;
+  - dans les styles Défilement et Panneau latéral, quand la ligne active se termine, sa couleur s'éteint en fondu sur 500 ms pendant que le défilement amène la suivante (transition d'environ 0,8 s, courbe douce) ;
+  - les autres lignes sont atténuées et floutées selon leur distance ;
   - les lignes inactives sont plus discrètes ; le crédit de la source apparaît en bas ;
   - des points animés apparaissent pendant les passages instrumentaux (trous de plusieurs secondes).
 - Pause → l'affichage se fige. Reprise → il continue. Avance/retour rapide dans le lecteur → les paroles se recalent (saut direct pour un grand déplacement, ajustement doux pour un petit écart).
@@ -221,7 +226,7 @@ Teste ensuite chaque raccourci :
 | `LOGO+SHIFT+F7` | style suivant (Karaoké → Défilement → Panneau → Karaoké) |
 | `LOGO+SHIFT+F8` | paroles suivantes (change de candidat parmi les alternatives) |
 
-**Si un raccourci ne réagit pas** : note le message d'erreur éventuel dans `diagnostics` (`shortcuts[].error`) et si KDE a affiché une fenêtre de confirmation. En attendant, les commandes CLI (`overlayrics toggle`, `overlayrics edit`, `overlayrics offset +50`, `overlayrics next`, `overlayrics style`) remplissent les mêmes fonctions.
+**Si un raccourci ne réagit pas** : vérifie d'abord que `~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop` existe (étape 0), puis note le message d'erreur éventuel dans `diagnostics` (`shortcuts[].error`) et si KDE a affiché une fenêtre de confirmation. En attendant, les commandes CLI (`overlayrics toggle`, `overlayrics edit`, `overlayrics offset +50`, `overlayrics next`, `overlayrics style`) remplissent les mêmes fonctions.
 
 ---
 
@@ -248,6 +253,7 @@ overlayrics settings
   - `Pas de paroles pour ce morceau` : l'overlay affiche `Pas de paroles pour ce morceau` (ou se masque si l'option « masquer sans paroles » est cochée).
   - `Oublier le choix manuel` : l'overlay reprend la recherche automatique.
 - **Raccourcis** : décoche « Activer les raccourcis globaux » → les raccourcis ne réagissent plus et l'onglet affiche `désactivé` ; recoche → ils se relient à nouveau. Change un déclencheur (ex. `LOGO+SHIFT+F6` pour `toggle`), puis appuie sur `Entrée` ou clique ailleurs dans la fenêtre → l'état `lié : …` se met à jour et la nouvelle combinaison fonctionne.
+- **Mises à jour** : l'onglet affiche la version installée (`0.2.0`), la dernière version publiée et la date de la dernière vérification (la vérification automatique a lieu au démarrage). `Vérifier maintenant` interroge GitHub sans rien installer : le message doit indiquer soit `Overlayrics est à jour (version 0.2.0)`, soit `Mise à jour X.Y.Z disponible`. Si une version plus récente est publiée (après le tag `vX.Y.Z` et la fin du workflow de release), `Installer la mise à jour` télécharge l'archive, vérifie `SHA256SUMS`, remplace l'exécutable puis active `Redémarrer Overlayrics` ; le redémarrage relance le démon avec la nouvelle version (vérifie `overlayrics --version`). En CLI : `overlayrics update --check`, puis `overlayrics update` et `overlayrics restart` si une version est disponible. Décoche « Rechercher les nouvelles versions automatiquement » → `overlayrics show-config | grep -A1 '\[update\]'` montre `auto = false` et aucune vérification automatique ne part au démarrage suivant.
 - **Cache & diagnostic** : statistiques du cache, `Vider le cache des paroles` (les choix manuels et décalages sont conservés), GPU, état de l'overlay, liste des lecteurs détectés.
 - Ferme la fenêtre : l'overlay continue de fonctionner. Rouvre-la : les valeurs sont toujours là. Puis :
   ```bash

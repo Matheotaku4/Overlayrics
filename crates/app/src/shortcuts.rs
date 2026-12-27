@@ -10,6 +10,10 @@ use tokio::sync::mpsc;
 
 use crate::daemon::AppEvent;
 
+/// The portal app id only needs to be registered once per process (it must be
+/// the first portal call on the shared session connection).
+static APP_ID_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn statuses_from_config(
     cfg: &ShortcutsConfig,
     bound: &[(String, String)],
@@ -77,6 +81,31 @@ async fn bind_session(
         // Stay idle until the settings change again.
         return rebind.recv().await;
     }
+    // The portal needs an application id for host (non-sandboxed) apps. It must
+    // match the basename of the installed desktop file
+    // (`io.github.matheotaku4.Overlayrics.desktop`). Registration has to be the
+    // first portal call on the shared session connection, so it comes before
+    // `GlobalShortcuts::new()`.
+    let mut app_id_note: Option<String> = None;
+    if !APP_ID_REGISTERED.load(std::sync::atomic::Ordering::SeqCst) {
+        match "io.github.matheotaku4.Overlayrics".parse::<ashpd::AppID>() {
+            Ok(app_id) => match ashpd::register_host_app(app_id).await {
+                Ok(()) => {
+                    APP_ID_REGISTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "identifiant d'application non enregistré auprès du portail : {e}"
+                    );
+                    app_id_note = Some(e.to_string());
+                }
+            },
+            Err(e) => {
+                tracing::warn!("identifiant d'application invalide : {e}");
+                app_id_note = Some(e.to_string());
+            }
+        }
+    }
     let portal = match GlobalShortcuts::new().await {
         Ok(p) => p,
         Err(e) => {
@@ -88,10 +117,20 @@ async fn bind_session(
             return rebind.recv().await;
         }
     };
+    let hint = match &app_id_note {
+        Some(n) => format!(
+            " ; identifiant d'application refusé ({n}) : installez io.github.matheotaku4.Overlayrics.desktop dans ~/.local/share/applications"
+        ),
+        None => String::new(),
+    };
     let session = match portal.create_session(CreateSessionOptions::default()).await {
         Ok(s) => s,
         Err(e) => {
-            publish_error(&cfg, &tx, format!("session de raccourcis refusée ({e})"));
+            publish_error(
+                &cfg,
+                &tx,
+                format!("session de raccourcis refusée ({e}){hint}"),
+            );
             return rebind.recv().await;
         }
     };

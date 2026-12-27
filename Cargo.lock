@@ -2559,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2568,6 +2568,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui",
+ "flate2",
  "futures-util",
  "image",
  "ksni",
@@ -2576,6 +2577,7 @@ dependencies = [
  "overlayrics-core",
  "overlayrics-render",
  "pollster",
+ "reqwest",
  "serde",
  "serde_json",
  "smithay-client-toolkit 0.21.1",
@@ -2591,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "image",
@@ -2608,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",

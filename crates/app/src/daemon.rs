@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use image::RgbaImage;
 use overlayrics_core::cache::{ChoiceStore, LyricsCache, OffsetStore, TrackChoice};
 use overlayrics_core::clean::clean_title;
@@ -16,6 +16,7 @@ use overlayrics_core::parse;
 use overlayrics_core::paths::Paths;
 use overlayrics_core::protocol::{
     Command, LyricsView, PlayerInfo, PreviewView, Reply, ShortcutStatus, StateSnapshot, TrackView,
+    UpdateStatus,
 };
 use overlayrics_core::providers::{self, AutoOptions, FetchedLyrics, LyricsCandidate, ProviderCtx};
 use serde_json::json;
@@ -23,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::ipc::Subscribers;
 use crate::media::{MediaPlayer, MediaSnapshot};
+use crate::update::{self, ReleaseInfo, UpdateEvent};
 
 /// Events processed by the daemon/overlay event loop.
 pub enum AppEvent {
@@ -55,6 +57,10 @@ pub enum AppEvent {
     Command(Command),
     EditExit,
     EditConfig(Box<Config>),
+    /// Periodic tick: run the automatic update check when enabled.
+    AutoUpdateCheck,
+    /// Result of an asynchronous update task (check or install).
+    Update(UpdateEvent),
 }
 
 pub struct Daemon {
@@ -98,6 +104,17 @@ pub struct Daemon {
     pub tx: calloop::channel::Sender<AppEvent>,
     pub tokio: tokio::runtime::Handle,
     pub shortcuts_tx: mpsc::UnboundedSender<ShortcutsConfig>,
+    pub update: UpdateStatus,
+    pub latest_release: Option<ReleaseInfo>,
+    /// Set by `Command::Restart`: after shutdown, a new daemon is started.
+    pub restart_requested: bool,
+    /// Absolute path of the running executable, captured at startup. It stays
+    /// valid after the updater replaces the file on disk (unlike
+    /// `current_exe()`, which then ends with `" (deleted)"`).
+    pub exe_path: std::path::PathBuf,
+    /// True once any update check was started (success or failure), so a
+    /// failed automatic check is not retried on every settings change.
+    update_attempted: bool,
 }
 
 pub fn now_ns() -> u64 {
@@ -168,6 +185,120 @@ impl Daemon {
             tx,
             tokio,
             shortcuts_tx,
+            update: update::initial_status(),
+            latest_release: None,
+            restart_requested: false,
+            exe_path: update::exe_path(),
+            update_attempted: false,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Auto-update
+    // ------------------------------------------------------------------
+
+    /// Automatic check: only when enabled in the settings and not already busy.
+    pub fn maybe_auto_check(&mut self) {
+        if !self.cfg.update.auto || self.update.busy {
+            return;
+        }
+        self.spawn_update_check(false);
+    }
+
+    fn spawn_update_check(&mut self, manual: bool) {
+        if self.update.busy {
+            if manual {
+                self.update.message = Some("Vérification déjà en cours…".into());
+            }
+            return;
+        }
+        self.update.busy = true;
+        self.update_attempted = true;
+        self.update.message = Some("Recherche d'une nouvelle version…".into());
+        let tx = self.tx.clone();
+        self.tokio.spawn(async move {
+            let res = update::fetch_latest().await;
+            let _ = tx.send(AppEvent::Update(UpdateEvent::CheckFinished(res)));
+        });
+    }
+
+    fn spawn_update_install(&mut self) {
+        if self.update.busy {
+            self.update.message = Some("Une opération de mise à jour est déjà en cours…".into());
+            return;
+        }
+        if self.update.restart_required {
+            self.update.message =
+                Some("Mise à jour déjà installée ; redémarrez Overlayrics.".into());
+            return;
+        }
+        let Some(info) = self.latest_release.clone() else {
+            self.update.message =
+                Some("Aucune mise à jour connue : lancez d'abord une vérification.".into());
+            return;
+        };
+        if !self.update.available {
+            self.update.message = Some(format!(
+                "Overlayrics est déjà à jour (version {}).",
+                update::CURRENT_VERSION
+            ));
+            return;
+        }
+        self.update.busy = true;
+        self.update.message = Some(format!("Téléchargement de la version {}…", info.version));
+        let tx = self.tx.clone();
+        let exe = self.exe_path.clone();
+        self.tokio.spawn(async move {
+            let res = update::install(&info, &exe).await;
+            let _ = tx.send(AppEvent::Update(UpdateEvent::InstallFinished(res)));
+        });
+    }
+
+    /// Apply the result of an asynchronous check or installation.
+    pub fn on_update_event(&mut self, event: UpdateEvent) {
+        match event {
+            UpdateEvent::CheckFinished(Ok(info)) => {
+                let newer = update::is_newer(&info.version, update::CURRENT_VERSION);
+                self.update.busy = false;
+                self.update.latest_version = Some(info.version.clone());
+                self.update.release_url = Some(info.html_url.clone());
+                self.update.notes = if info.notes.is_empty() {
+                    None
+                } else {
+                    Some(info.notes.chars().take(800).collect())
+                };
+                self.update.last_check_unix = Some(update::now_unix());
+                self.update.available = newer && !self.update.restart_required;
+                self.update.message = Some(if self.update.restart_required {
+                    "Mise à jour installée ; redémarrez Overlayrics pour l'utiliser.".into()
+                } else if newer {
+                    format!(
+                        "Mise à jour {} disponible (version actuelle {}).",
+                        info.version,
+                        update::CURRENT_VERSION
+                    )
+                } else {
+                    format!(
+                        "Overlayrics est à jour (version {}).",
+                        update::CURRENT_VERSION
+                    )
+                });
+                self.latest_release = Some(info);
+            }
+            UpdateEvent::CheckFinished(Err(e)) => {
+                self.update.busy = false;
+                self.update.message = Some(format!("Vérification impossible : {e}"));
+            }
+            UpdateEvent::InstallFinished(Ok(msg)) => {
+                self.update.busy = false;
+                self.update.available = false;
+                self.update.restart_required = true;
+                self.update.message = Some(msg);
+            }
+            UpdateEvent::InstallFinished(Err(e)) => {
+                self.update.busy = false;
+                self.update.message = Some(format!("Installation impossible : {e}"));
+            }
         }
     }
 
@@ -260,6 +391,7 @@ impl Daemon {
             autostart_installed: self.autostart_installed,
             gpu: self.gpu.clone(),
             manual_choice: self.manual_choice.clone(),
+            update: self.update.clone(),
         }
     }
 
@@ -792,6 +924,11 @@ impl Daemon {
             let _ = self.shortcuts_tx.send(self.cfg.shortcuts.clone());
         }
         self.autostart_installed = self.paths.autostart_file().exists();
+        // Turning automatic updates on triggers a check when none was tried
+        // yet (a failed attempt is only retried at the next periodic tick).
+        if self.cfg.update.auto && !self.update_attempted && !self.update.busy {
+            self.spawn_update_check(false);
+        }
     }
 
     pub fn apply_edit_config(&mut self, mut cfg: Config) {
@@ -816,7 +953,10 @@ impl Daemon {
     fn set_autostart(&self, enabled: bool) -> Result<()> {
         let file = self.paths.autostart_file();
         if enabled {
-            let exe = std::env::current_exe().context("chemin de l'exécutable introuvable")?;
+            let exe = self.exe_path.clone();
+            if exe.as_os_str().is_empty() {
+                anyhow::bail!("chemin de l'exécutable introuvable");
+            }
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -852,6 +992,9 @@ impl Daemon {
             "track_key": self.track_key,
             "shortcuts": self.shortcuts,
             "autostart_file": self.paths.autostart_file().display().to_string(),
+            "update": self.update,
+            "restart_requested": self.restart_requested,
+            "exe_path": self.exe_path.display().to_string(),
         })
     }
 
@@ -1109,6 +1252,19 @@ impl Daemon {
                 Err(e) => Reply::err(None, format!("lancement au démarrage : {e}")),
             },
             Command::Diagnostics => Reply::ok_data(None, self.diagnostics()),
+            Command::CheckUpdate => {
+                self.spawn_update_check(true);
+                Reply::ok(None)
+            }
+            Command::InstallUpdate => {
+                self.spawn_update_install();
+                Reply::ok(None)
+            }
+            Command::Restart => {
+                self.restart_requested = true;
+                self.quit_requested = true;
+                Reply::ok(None)
+            }
             Command::Quit => {
                 self.quit_requested = true;
                 Reply::ok(None)

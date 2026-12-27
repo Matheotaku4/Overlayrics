@@ -17,7 +17,11 @@ Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE).
   - **Karaoké** : 1 à 2 lignes, discret.
   - **Défilement** : 3 à 5 lignes qui défilent avec transitions fluides.
   - **Panneau latéral** : pochette, titre, artiste et paroles.
-- **Animations** inspirées de Better Lyrics : remplissage progressif par syllabe ou par mot, mot actif légèrement agrandi avec halo, mise en valeur des notes longues, lignes inactives atténuées ou floutées, points animés pendant les passages instrumentaux, duos alignés de part et d'autre, voix de fond et chœurs plus petits.
+- **Animations identiques à Better Lyrics** (thème par défaut et moteur Braccato) :
+  - paroles synchronisées par ligne : les mots s'allument l'un après l'autre (un mot toutes les 50 ms, fondu de 330 ms, halo, brève vibration, vague de lettres) ;
+  - paroles mot à mot ou par syllabe : balayage progressif (départ 10 % avant le mot, durée 1,6 ×, bord doux de 0,1 largeur), halo, vibration et vague de lettres décalée, gonflement de 11 % sur les notes longues ;
+  - dans les styles Défilement et Panneau latéral, la ligne qui vient de finir s'éteint en fondu sur 500 ms ; le défilement utilise la courbe `cubic-bezier(0.86, 0, 0.2, 1)` et les durées de Better Lyrics (ligne active 825 ms, etc.) ;
+  - lignes inactives atténuées ou floutées, points animés pendant les passages instrumentaux, duos alignés de part et d'autre, voix de fond et chœurs plus petits.
 - **Sources de paroles modulaires** : Better Lyrics API (clé `X-API-Key` facultative), Unison, LRCLIB. Activation et ordre configurables. Les formats TTML (syllabe, mot, chœurs, duos, ruptures), LRC, LRC enrichi et texte simple sont convertis vers un modèle interne unique. La synchronisation la plus fine n'est retenue que si la durée et l'artiste correspondent ; aucune synchronisation mot à mot n'est inventée pour du texte brut.
 - **Choix manuel** : recherche sur toutes les sources, candidats avec aperçu, sélection, import d'un fichier `.lrc` ou `.ttml`, option « pas de paroles ». Le choix est mémorisé pour le morceau.
 - **Pochette et couleurs** : pochette du lecteur si elle existe, sinon iTunes Search API puis Cover Art Archive. Palette extraite de la pochette avec contraste garanti (WCAG) sur fond clair ou sombre, ou couleurs personnalisées.
@@ -46,29 +50,36 @@ Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE).
 git clone https://github.com/Matheotaku4/Overlayrics.git
 cd Overlayrics
 cargo build --release --locked -p overlayrics
+mkdir -p ~/.local/bin ~/.local/share/applications
 install -Dm755 target/release/overlayrics ~/.local/bin/overlayrics
+install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
 ```
+
+Le fichier `.desktop` donne l'identifiant d'application `io.github.matheotaku4.Overlayrics`, requis par le portail GlobalShortcuts pour lier les raccourcis globaux. Sans lui, les raccourcis ne peuvent pas être liés (les autres fonctions marchent).
 
 Pour un accès système (et pour le service utilisateur fourni) :
 
 ```bash
 sudo install -Dm755 target/release/overlayrics /usr/bin/overlayrics
+sudo install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop /usr/share/applications/io.github.matheotaku4.Overlayrics.desktop
 ```
 
 ### Paquet de release
 
-Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.1.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS`. Pour l'instant, aucun tag n'a été poussé : le workflow n'a donc pas encore tourné sur GitHub (le même build release `--locked` a été vérifié localement) :
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.2.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0   # déclenche la release
+git tag v0.2.0 && git push origin v0.2.0   # déclenche la release
 ```
 
 ```bash
-tar -xzf overlayrics-v0.1.0-x86_64-linux.tar.gz
-cd overlayrics-v0.1.0-x86_64-linux
+tar -xzf overlayrics-v0.2.0-x86_64-linux.tar.gz
+cd overlayrics-v0.2.0-x86_64-linux
 install -Dm755 overlayrics ~/.local/bin/overlayrics
-install -Dm644 overlayrics.desktop ~/.local/share/applications/overlayrics.desktop
+install -Dm644 io.github.matheotaku4.Overlayrics.desktop ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
 ```
+
+La mise à jour automatique intégrée (voir plus bas) télécharge cette même archive et vérifie `SHA256SUMS`.
 
 ### Arch Linux
 
@@ -128,10 +139,13 @@ Options globales : `--debug` (journal détaillé sur stderr), `--json` (sortie J
 | `overlayrics watch` | Suit les changements d'état (une ligne par événement) |
 | `overlayrics players` | Liste les lecteurs média détectés |
 | `overlayrics select-player <id>` / `--auto` | Choisit le lecteur prioritaire / revient à l'automatique |
-| `overlayrics diagnostics` | Diagnostic complet en JSON (GPU, Wayland, horloge, cache, raccourcis…) |
-| `overlayrics settings [--tab general\|appearance\|colors\|sources\|shortcuts\|cache]` | Ouvre les réglages sur un onglet |
+| `overlayrics diagnostics` | Diagnostic complet en JSON (GPU, Wayland, horloge, cache, raccourcis, mise à jour…) |
+| `overlayrics settings [--tab general\|appearance\|colors\|sources\|shortcuts\|updates\|cache]` | Ouvre les réglages sur un onglet |
 | `overlayrics cache stats` / `cache clear` | Statistiques ou vidage du cache de paroles (les choix et décalages sont conservés) |
 | `overlayrics autostart on\|off\|status` | Lancement au démarrage de la session |
+| `overlayrics update --check` | Vérifie la dernière version publiée sur GitHub, sans installer |
+| `overlayrics update` | Vérifie puis installe la nouvelle version (archive vérifiée par SHA-256) |
+| `overlayrics restart` | Redémarre le démon pour utiliser la version installée |
 | `overlayrics config` / `show-config` | Chemin du fichier de configuration / configuration effective en TOML |
 | `overlayrics quit` | Arrête le démon |
 
@@ -149,6 +163,18 @@ Lorsque le démon démarre, il demande au portail XDG GlobalShortcuts de lier le
 | `next_lyrics` | Paroles suivantes | `LOGO+SHIFT+F8` |
 
 Vous pouvez aussi lier les sous-commandes (`overlayrics toggle`, `overlayrics offset +50`, `overlayrics edit`, etc.) comme raccourcis personnalisés dans les réglages KDE.
+
+Le portail exige un identifiant d'application. Le démon enregistre `io.github.matheotaku4.Overlayrics` au démarrage ; il faut donc que le fichier `io.github.matheotaku4.Overlayrics.desktop` soit installé dans `~/.local/share/applications/` ou `/usr/share/applications/` (voir Installation).
+
+### Mises à jour automatiques
+
+L'onglet **Mises à jour** des réglages (`[update] auto = true` dans la configuration, activé par défaut) lance une vérification au démarrage du démon puis toutes les 6 heures : Overlayrics interroge la dernière release GitHub de `Matheotaku4/Overlayrics` et **signale** la version disponible sans rien installer.
+
+- **Vérifier maintenant** (ou `overlayrics update --check`) : compare la version installée à la dernière version publiée.
+- **Installer la mise à jour** (ou `overlayrics update`) : télécharge `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` et `SHA256SUMS`, vérifie l'empreinte SHA-256 de l'archive, extrait le binaire `overlayrics`, puis remplace atomiquement l'exécutable courant (écriture dans un fichier temporaire voisin puis renommage ; un fichier en cours d'exécution peut être remplacé sous Linux).
+- **Redémarrer Overlayrics** (ou `overlayrics restart`) : arrête le démon et en relance un avec le nouvel exécutable ; la configuration, le cache et les choix sont conservés.
+
+Si l'exécutable est dans un dossier non inscriptible (par exemple `/usr/bin` avec un paquet système), l'installation s'arrête sur un message clair : utilisez alors le gestionnaire de paquets ou réinstallez dans `~/.local/bin`.
 
 ### Mode édition
 
@@ -168,6 +194,7 @@ La fenêtre de réglages (`overlayrics settings`) est un processus séparé qui 
 - **Couleurs** : mode automatique (palette de la pochette, contraste garanti) ou personnalisé (accent, texte chanté, texte non chanté, fond, chœurs) avec sélecteurs et codes hexadécimaux.
 - **Sources & paroles** : ordre et activation des fournisseurs, clé API Better Lyrics, recherche manuelle, candidats avec aperçu, choix, alternative suivante, import `.lrc`/`.ttml`, « pas de paroles », oubli du choix manuel.
 - **Raccourcis** : activation, déclencheurs, état de liaison renvoyé par le portail.
+- **Mises à jour** : recherche automatique, version installée et dernière version publiée, date de la dernière vérification, message d'état ou d'erreur, boutons `Vérifier maintenant`, `Installer la mise à jour`, `Redémarrer Overlayrics`, lien vers la release et notes de version.
 - **Cache & diagnostic** : statistiques et vidage du cache, version, GPU, état de l'overlay, lecteurs détectés, erreurs éventuelles.
 
 ---
@@ -258,6 +285,9 @@ offset_plus = "LOGO+SHIFT+F11"
 offset_minus = "LOGO+SHIFT+F12"
 next_style = "LOGO+SHIFT+F7"
 next_lyrics = "LOGO+SHIFT+F8"
+
+[update]
+auto = true                  # vérification au démarrage puis toutes les 6 h
 ```
 
 ---
@@ -272,7 +302,8 @@ Le guide pas à pas (commandes et observations attendues pour l'overlay, les cli
 - `overlayrics diagnostics` : version, GPU utilisé, erreur Wayland ou GPU éventuelle, état du cache, de l'horloge, des raccourcis et des lecteurs.
 - **L'overlay ne s'affiche pas** : vérifiez `overlayrics status` (champ « alerte »), que la session est bien Wayland avec KWin Plasma 6 (`wlr-layer-shell`), et que `WAYLAND_DISPLAY` est défini pour le démon. Un échec de `wgpu` (pilote Vulkan/GL) est signalé sans arrêter le démon.
 - **Aucun lecteur détecté** : `overlayrics players` liste ce que voient MPRIS et BlueZ. Pour un téléphone Bluetooth, vérifiez que le profil AVRCP est actif et que BlueZ expose `org.bluez.MediaPlayer1` (`busctl --system tree org.bluez`).
-- **Raccourcis non liés** : le portail GlobalShortcuts doit être disponible sur le bus de session ; KDE peut demander une confirmation au premier lancement. Les sous-commandes CLI restent disponibles.
+- **Raccourcis non liés** : le portail GlobalShortcuts doit être disponible sur le bus de session et le fichier `io.github.matheotaku4.Overlayrics.desktop` doit être installé dans `~/.local/share/applications/` ou `/usr/share/applications/` (sans identifiant d'application, le portail répond `An app id is required`). KDE peut demander une confirmation au premier lancement. Les sous-commandes CLI restent disponibles.
+- **Mise à jour** : `overlayrics update --check` affiche le résultat sans rien installer ; `overlayrics diagnostics` contient l'objet `update`. En cas d'erreur réseau ou GitHub, le message exact apparaît dans l'onglet **Mises à jour**. Pour publier une version : monter la version dans `Cargo.toml`, puis pousser le tag `vX.Y.Z` correspondant.
 - **Paroles introuvables ou mauvaise synchronisation** : ouvrez les réglages, onglet **Sources & paroles**, cherchez manuellement, choisissez un autre candidat, importez un fichier ou marquez « pas de paroles ». Ajustez le décalage avec `overlayrics offset ±50`.
 
 ---
@@ -290,7 +321,7 @@ crates/
 ```
 
 ```bash
-cargo test --workspace                          # 77 tests cœur + 5 tests rendu
+cargo test --workspace                          # 79 tests cœur + 7 tests application + 7 tests rendu
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo run -p overlayrics -- --help
@@ -304,8 +335,10 @@ Le développement a été réalisé dans une machine virtuelle **sans compositeu
 
 - compilation de tout le workspace en debug et en release ;
 - `cargo clippy --workspace --all-targets -- -D warnings` sans avertissement et `cargo fmt --all --check` propre ;
-- 77 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration, cache, palette, fournisseurs avec réponses simulées) et 5 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux) ;
-- démarrage réel du démon sans Wayland ni D-Bus : socket IPC, `status`, `watch`, `toggle`, `offset`, `style`, `cache`, `diagnostics`, `autostart` et `quit` ont fonctionné, avec des erreurs Wayland, D-Bus, tray et raccourcis journalisées proprement et sans plantage.
+- 79 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration, cache, palette, fournisseurs avec réponses simulées, protocole IPC, courbes et constantes d'animation), 7 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo) et 7 tests dans `overlayrics` (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement) ;
+- démarrage réel du démon sans Wayland ni D-Bus : socket IPC, `status`, `watch`, `toggle`, `offset`, `style`, `cache`, `diagnostics`, `autostart`, `update --check` et `quit` ont fonctionné, avec des erreurs Wayland, D-Bus, tray et raccourcis journalisées proprement et sans plantage.
+- la chaîne de mise à jour a été exercée en réel : un build de test `0.0.9` a vu la release GitHub `v0.1.0` (« Mise à jour 0.1.0 disponible »), `overlayrics update` a téléchargé l'archive publiée, vérifié `SHA256SUMS`, extrait le binaire et remplacé l'exécutable (le fichier installé répond ensuite `overlayrics 0.1.0`) ; `overlayrics restart` a été vérifié après remplacement de l'exécutable sur disque (le démon relance le nouveau fichier et répond) ; le démon `0.2.0` face à la release `v0.1.0` répond « Overlayrics est à jour ».
+- le rendu de l'interface (overlay Wayland, fenêtre de réglages et onglet **Mises à jour**, animation à l'écran) n'a pas pu être vu dans cette machine : il reste à valider sur la session KDE.
 
 Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur une session KDE Plasma 6 réelle :
 
@@ -320,7 +353,7 @@ Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur un
 
 - **Auteur** : Matheotaku4 (`matheobeucler1@gmail.com`).
 - **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0) : référence pour la logique des animations (remplissage progressif, mot actif, halo, notes longues, transitions, lignes inactives, chœurs, duos). Les effets sont réimplémentés nativement en Rust dans ce projet ; aucun code de l'extension n'est embarqué. Overlayrics est publié sous GPL-3.0 pour respecter cette filiation.
-- **Braccato** (MIT) : moteur de rendu et animations de mots (`wordAnimations.ts`, `theme.rs`) consultés comme référence pour les courbes et les thèmes de pulsation.
+- **Braccato** (MIT) : moteur de rendu et animations de mots (`wordAnimations.ts`, `animationConfig.ts`, `letterPlans.ts`, `lineScrollStyle.ts`, `theme.rs`) consultés comme référence pour les courbes, les durées et les thèmes de pulsation. Les constantes reproduites sont listées dans `crates/core/src/anim.rs`.
 - **Better Lyrics API** et **Unison** (base communautaire Better Lyrics) : fournisseurs de paroles ; les crédits Unison sont affichés dans l'overlay.
 - **LRCLIB** (https://lrclib.net) : fournisseur de paroles sans clé.
 - **iTunes Search API** et **Cover Art Archive** : recherche de pochette lorsque le lecteur n'en fournit pas.

@@ -156,17 +156,21 @@ struct Paint {
 
 #[derive(Clone, Copy, Debug)]
 struct Transform {
-    scale: f32,
+    x_scale: f32,
+    y_scale: f32,
     pivot_x: f32,
     pivot_y: f32,
+    dx: f32,
     lift_y: f32,
 }
 
 impl Transform {
     const IDENTITY: Transform = Transform {
-        scale: 1.0,
+        x_scale: 1.0,
+        y_scale: 1.0,
         pivot_x: 0.0,
         pivot_y: 0.0,
+        dx: 0.0,
         lift_y: 0.0,
     };
 }
@@ -178,6 +182,57 @@ fn rgba(c: Rgba, alpha: f32) -> [f32; 4] {
         c.b as f32 / 255.0,
         (c.a as f32 / 255.0) * alpha.clamp(0.0, 1.0),
     ]
+}
+
+/// Linear mix of two straight-alpha colours.
+fn mix_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+/// Separable Gaussian blur of a single-channel alpha plane.
+fn gaussian_blur(plane: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    let radius = (sigma * 2.2).ceil().max(1.0) as i32;
+    let mut kernel = Vec::with_capacity((radius * 2 + 1) as usize);
+    let mut sum = 0.0f32;
+    for i in -radius..=radius {
+        let x = i as f32 / sigma;
+        let v = (-0.5 * x * x).exp();
+        kernel.push(v);
+        sum += v;
+    }
+    for k in &mut kernel {
+        *k /= sum;
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (k, weight) in kernel.iter().enumerate() {
+                let sx = (x as i32 + k as i32 - radius).clamp(0, (w - 1) as i32) as usize;
+                acc += plane[row + sx] * weight;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (k, weight) in kernel.iter().enumerate() {
+                let sy = (y as i32 + k as i32 - radius).clamp(0, (h - 1) as i32) as usize;
+                acc += tmp[sy * w + x] * weight;
+            }
+            out[y * w + x] = acc;
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -206,12 +261,15 @@ fn quad(
     let mut y = (raw.y - e.top) as f32 + shift.1;
     let mut w = e.w as f32;
     let mut h = e.h as f32;
-    if (tr.scale - 1.0).abs() > 0.0005 {
-        x = tr.pivot_x + (x - tr.pivot_x) * tr.scale;
-        y = tr.pivot_y + (y - tr.pivot_y) * tr.scale;
-        w *= tr.scale;
-        h *= tr.scale;
+    if (tr.x_scale - 1.0).abs() > 0.0005 {
+        x = tr.pivot_x + (x - tr.pivot_x) * tr.x_scale;
+        w *= tr.x_scale;
     }
+    if (tr.y_scale - 1.0).abs() > 0.0005 {
+        y = tr.pivot_y + (y - tr.pivot_y) * tr.y_scale;
+        h *= tr.y_scale;
+    }
+    x += tr.dx;
     y += tr.lift_y;
     GlyphDraw {
         x,
@@ -244,6 +302,43 @@ fn scale_quads(quads: &mut [GlyphDraw], scale: f32, cx: f32, cy: f32) {
     }
 }
 
+/// Push the outline copies of one glyph into the under layer (drawn before
+/// the glows and the glyphs).
+fn push_outline(
+    sets: &mut EmitSets,
+    raw: &RawGlyph,
+    e: &AtlasEntry,
+    tr: Transform,
+    outline: Option<(Paint, f32)>,
+) {
+    if let Some((paint, dist)) = outline {
+        for (dx, dy) in OUTLINE_DIRS {
+            sets.under
+                .push(quad(raw, e, paint, tr, (dx * dist, dy * dist)));
+        }
+    }
+}
+
+/// Byte spans of whitespace-separated words in `text`, as Better Lyrics
+/// splits line-synced lyrics into words.
+fn text_word_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                out.push((s, i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, text.len()));
+    }
+    out
+}
+
 fn word_spans(words: &[LyricWord]) -> Vec<(usize, usize)> {
     let mut spans = Vec::with_capacity(words.len());
     let mut off = 0usize;
@@ -266,7 +361,13 @@ fn part_spans(word: &LyricWord) -> Vec<(usize, usize, bool, u64, u64)> {
     for p in &word.parts {
         let start = off;
         let end = start + p.text.len();
-        out.push((start, end, p.timed, p.start_ms, p.end_ms));
+        let (s_ms, e_ms) = if p.timed {
+            (p.start_ms, p.end_ms)
+        } else {
+            // Untimed (literal) parts are sung over the whole word.
+            (word.start_ms, word.end_ms)
+        };
+        out.push((start, end, p.timed, s_ms, e_ms));
         off = end;
     }
     out
@@ -287,6 +388,17 @@ struct ScrollState {
     anim_start: f32,
     last_ms: f32,
     initialized: bool,
+}
+
+/// Which lyric line is active, and which one just stopped being active, so
+/// its highlight can fade out over 500 ms like in Better Lyrics.
+#[derive(Clone, Copy, Default)]
+struct HighlightTrack {
+    doc_fp: u64,
+    active: Option<usize>,
+    prev: Option<usize>,
+    prev_left_ms: f32,
+    valid: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -423,12 +535,14 @@ pub struct SceneBuilder {
     layouts: HashMap<LayoutKey, Buffer>,
     atlas_size: u32,
     atlas: HashMap<cosmic_text::CacheKey, AtlasEntry>,
+    glow_atlas: HashMap<cosmic_text::CacheKey, Option<AtlasEntry>>,
     atlas_x: u32,
     atlas_y: u32,
     atlas_row: u32,
     pending_uploads: Vec<GlyphUpload>,
     reset_requested: bool,
     scroll: ScrollState,
+    highlight: HighlightTrack,
     focus: FocusConfig,
 }
 
@@ -445,14 +559,51 @@ impl SceneBuilder {
             layouts: HashMap::new(),
             atlas_size,
             atlas: HashMap::new(),
+            glow_atlas: HashMap::new(),
             atlas_x: 0,
             atlas_y: 0,
             atlas_row: 0,
             pending_uploads: Vec::new(),
             reset_requested: false,
             scroll: ScrollState::default(),
+            highlight: HighlightTrack::default(),
             focus: FocusConfig::default(),
         }
+    }
+
+    /// Remember which lyric line is active. `None` means no lyric line is
+    /// active right now (intro, instrumental gap); the previous line then
+    /// fades its highlight out.
+    fn note_active_line(&mut self, doc_fp: u64, line_idx: Option<usize>, t_ms: f32) {
+        let hl = &mut self.highlight;
+        if !hl.valid || hl.doc_fp != doc_fp {
+            *hl = HighlightTrack {
+                doc_fp,
+                active: line_idx,
+                prev: None,
+                prev_left_ms: t_ms,
+                valid: true,
+            };
+            return;
+        }
+        if hl.active != line_idx {
+            hl.prev = hl.active;
+            hl.prev_left_ms = t_ms;
+            hl.active = line_idx;
+        }
+    }
+
+    /// Remaining highlight (`1..0`) of a line that stopped being active less
+    /// than 500 ms ago.
+    fn exit_fade(&self, doc_fp: u64, line_idx: usize, t_ms: f32) -> f32 {
+        let hl = &self.highlight;
+        if !hl.valid || hl.doc_fp != doc_fp || hl.prev != Some(line_idx) {
+            return 0.0;
+        }
+        if t_ms < hl.prev_left_ms {
+            return 0.0;
+        }
+        anim::fade_out(t_ms - hl.prev_left_ms)
     }
 
     /// Build one frame. Retries once if the glyph atlas filled up.
@@ -476,9 +627,75 @@ impl SceneBuilder {
 
     fn clear_atlas(&mut self) {
         self.atlas.clear();
+        self.glow_atlas.clear();
         self.atlas_x = 0;
         self.atlas_y = 0;
         self.atlas_row = 0;
+    }
+
+    fn swash_image(
+        &mut self,
+        key: &cosmic_text::CacheKey,
+    ) -> Option<(i32, i32, u32, u32, Vec<u8>)> {
+        let img = self.swash.get_image(&mut self.font_system, *key).as_ref()?;
+        if img.placement.width == 0 || img.placement.height == 0 || img.data.is_empty() {
+            return None;
+        }
+        Some((
+            img.placement.left,
+            img.placement.top,
+            img.placement.width,
+            img.placement.height,
+            img.data.clone(),
+        ))
+    }
+
+    /// Reserve `w × h` pixels in the atlas. Returns `None` when the atlas is
+    /// full; `reset_requested` is then set so the pass is rebuilt from scratch.
+    fn alloc_atlas_rect(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if w + 1 > self.atlas_size || h + 1 > self.atlas_size {
+            return None;
+        }
+        if self.atlas_x + w + 1 > self.atlas_size {
+            self.atlas_x = 0;
+            self.atlas_y += self.atlas_row + 1;
+            self.atlas_row = 0;
+        }
+        if self.atlas_y + h + 1 > self.atlas_size {
+            self.reset_requested = true;
+            return None;
+        }
+        let ax = self.atlas_x;
+        let ay = self.atlas_y;
+        self.atlas_x += w + 1;
+        self.atlas_row = self.atlas_row.max(h);
+        Some((ax, ay))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn atlas_entry(
+        &self,
+        ax: u32,
+        ay: u32,
+        w: u32,
+        h: u32,
+        left: i32,
+        top: i32,
+        is_color: bool,
+    ) -> AtlasEntry {
+        let size = self.atlas_size as f32;
+        AtlasEntry {
+            u0: ax as f32 / size,
+            v0: ay as f32 / size,
+            u1: (ax + w) as f32 / size,
+            v1: (ay + h) as f32 / size,
+            left,
+            top,
+            w,
+            h,
+            empty: false,
+            is_color,
+        }
     }
 
     fn ensure_glyph(&mut self, key: &cosmic_text::CacheKey) -> Option<AtlasEntry> {
@@ -488,21 +705,7 @@ impl SceneBuilder {
         if let Some(e) = self.atlas.get(key) {
             return if e.empty { None } else { Some(*e) };
         }
-        let image = match self.swash.get_image(&mut self.font_system, *key) {
-            Some(img)
-                if img.placement.width > 0 && img.placement.height > 0 && !img.data.is_empty() =>
-            {
-                Some((
-                    img.placement.left,
-                    img.placement.top,
-                    img.placement.width,
-                    img.placement.height,
-                    img.data.clone(),
-                ))
-            }
-            _ => None,
-        };
-        let Some((left, top, w, h, data)) = image else {
+        let Some((left, top, w, h, data)) = self.swash_image(key) else {
             self.atlas.insert(
                 *key,
                 AtlasEntry {
@@ -520,23 +723,6 @@ impl SceneBuilder {
             );
             return None;
         };
-        if w + 1 > self.atlas_size || h + 1 > self.atlas_size {
-            return None;
-        }
-        if self.atlas_x + w + 1 > self.atlas_size {
-            self.atlas_x = 0;
-            self.atlas_y += self.atlas_row + 1;
-            self.atlas_row = 0;
-        }
-        if self.atlas_y + h + 1 > self.atlas_size {
-            self.reset_requested = true;
-            return None;
-        }
-        let ax = self.atlas_x;
-        let ay = self.atlas_y;
-        self.atlas_x += w + 1;
-        self.atlas_row = self.atlas_row.max(h);
-
         let count = (w * h) as usize;
         let is_color = data.len() == count * 4;
         let mut pixels = Vec::with_capacity(count * 4);
@@ -572,19 +758,8 @@ impl SceneBuilder {
                 return None;
             }
         }
-        let size = self.atlas_size as f32;
-        let entry = AtlasEntry {
-            u0: ax as f32 / size,
-            v0: ay as f32 / size,
-            u1: (ax + w) as f32 / size,
-            v1: (ay + h) as f32 / size,
-            left,
-            top,
-            w,
-            h,
-            empty: false,
-            is_color,
-        };
+        let (ax, ay) = self.alloc_atlas_rect(w, h)?;
+        let entry = self.atlas_entry(ax, ay, w, h, left, top, is_color);
         self.pending_uploads.push(GlyphUpload {
             x: ax,
             y: ay,
@@ -593,6 +768,62 @@ impl SceneBuilder {
             data: pixels,
         });
         self.atlas.insert(*key, entry);
+        Some(entry)
+    }
+
+    /// Blurred copy of a glyph, used for the highlight halo. `sigma_px` is the
+    /// Gaussian standard deviation in physical pixels; the entry is cached in
+    /// the atlas and expanded by the halo radius on every side.
+    fn ensure_glow(&mut self, key: &cosmic_text::CacheKey, sigma_px: f32) -> Option<AtlasEntry> {
+        if self.reset_requested {
+            return None;
+        }
+        if let Some(entry) = self.glow_atlas.get(key) {
+            return *entry;
+        }
+        let Some((left, top, w, h, data)) = self.swash_image(key) else {
+            self.glow_atlas.insert(*key, None);
+            return None;
+        };
+        let count = (w * h) as usize;
+        if data.len() != count {
+            // Colour glyphs (emoji) are drawn without a halo.
+            self.glow_atlas.insert(*key, None);
+            return None;
+        }
+        let sigma = sigma_px.max(1.0);
+        let pad = (sigma * 2.2).ceil() as u32;
+        let gw = w + pad * 2;
+        let gh = h + pad * 2;
+        let mut plane = vec![0.0f32; (gw * gh) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                plane[((y + pad) * gw + x + pad) as usize] =
+                    data[(y * w + x) as usize] as f32 / 255.0;
+            }
+        }
+        let blurred = gaussian_blur(&plane, gw as usize, gh as usize, sigma);
+        let peak = blurred.iter().fold(0.0f32, |m, v| m.max(*v));
+        if peak <= 1e-4 {
+            self.glow_atlas.insert(*key, None);
+            return None;
+        }
+        let (ax, ay) = self.alloc_atlas_rect(gw, gh)?;
+        let gain = 1.0 / peak;
+        let mut pixels = Vec::with_capacity((gw * gh * 4) as usize);
+        for v in &blurred {
+            let a = (v * gain * 255.0).round().clamp(0.0, 255.0) as u8;
+            pixels.extend_from_slice(&[255, 255, 255, a]);
+        }
+        let entry = self.atlas_entry(ax, ay, gw, gh, left - pad as i32, top + pad as i32, false);
+        self.pending_uploads.push(GlyphUpload {
+            x: ax,
+            y: ay,
+            w: gw,
+            h: gh,
+            data: pixels,
+        });
+        self.glow_atlas.insert(*key, Some(entry));
         Some(entry)
     }
 
@@ -1210,19 +1441,18 @@ impl SceneBuilder {
         if shaped.glyphs.is_empty() {
             return height;
         }
-        let t = spec.t_ms;
-        let unsung_col = spec.unsung;
-        let sung_col = spec.sung;
+        let t_ms = spec.t_ms;
+        let t = t_ms as f32;
         let entries: Vec<Option<AtlasEntry>> = shaped
             .glyphs
             .iter()
             .map(|g| self.ensure_glyph(&g.cache_key))
             .collect();
 
-        let line_highlight =
-            spec.active && spec.synced && (!spec.word_level || spec.words.is_empty());
         let word_highlight =
             spec.active && spec.synced && spec.word_level && !spec.words.is_empty();
+        let line_highlight = spec.active && spec.synced && !word_highlight;
+        let alpha_mul = if spec.is_bg { 0.85 } else { 1.0 };
 
         let mut sets = EmitSets::default();
         let outline_alpha = if spec.active {
@@ -1230,133 +1460,64 @@ impl SceneBuilder {
         } else {
             0.6 * spec.focus_opacity
         };
+        let outline_paint = ctx.outline.as_ref().map(|o| {
+            (
+                Paint {
+                    a: ctx.col(o.color, outline_alpha),
+                    b: ctx.col(o.color, outline_alpha),
+                    sweep: [0.0, 0.0],
+                    use_sweep: false,
+                    blur: 0.0,
+                },
+                o.dist,
+            )
+        });
 
-        if !line_highlight && !word_highlight {
-            // Uniform text.
-            let alpha_base = if spec.active {
+        if !word_highlight && !line_highlight {
+            // Inactive or plain line: uniform text. A line that just stopped
+            // being active blends from the highlight colour back to the
+            // resting colour over 500ms.
+            let base_alpha = if spec.active {
                 0.9
             } else {
                 0.88 * spec.focus_opacity.clamp(0.0, 1.0)
-            };
-            let alpha = if spec.is_bg {
-                alpha_base * 0.85
+            } * alpha_mul;
+            let base = ctx.col(spec.unsung, base_alpha);
+            let color = if spec.exit_fade > 0.0 {
+                let sung = ctx.col(spec.sung, spec.focus_opacity.clamp(0.6, 1.0) * alpha_mul);
+                mix_rgba(base, sung, spec.exit_fade)
             } else {
-                alpha_base
+                base
             };
             let paint = Paint {
-                a: ctx.col(unsung_col, alpha),
-                b: ctx.col(unsung_col, alpha),
+                a: color,
+                b: color,
                 sweep: [0.0, 0.0],
                 use_sweep: false,
                 blur: if spec.active { 0.0 } else { spec.blur },
             };
             for (i, raw) in shaped.glyphs.iter().enumerate() {
                 let Some(e) = entries[i] else { continue };
-                if let Some(o) = &ctx.outline {
-                    let op = Paint {
-                        a: ctx.col(o.color, outline_alpha),
-                        b: ctx.col(o.color, outline_alpha),
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
-                        blur: 0.0,
-                    };
-                    for (dx, dy) in OUTLINE_DIRS {
-                        sets.under.push(quad(
-                            raw,
-                            &e,
-                            op,
-                            Transform::IDENTITY,
-                            (dx * o.dist, dy * o.dist),
-                        ));
-                    }
-                }
+                push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
                 sets.regular
                     .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
             }
         } else if line_highlight {
-            // One sweep across the whole line, per wrapped row.
-            let mut run_ext: HashMap<usize, (f32, f32)> = HashMap::new();
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let x0 = (raw.x + e.left) as f32;
-                let x1 = x0 + e.w as f32;
-                let ent = run_ext.entry(raw.run).or_insert((f32::MAX, f32::MIN));
-                ent.0 = ent.0.min(x0);
-                ent.1 = ent.1.max(x1);
-            }
-            let edges = anim::sweep_edges(
-                t as f32,
-                spec.line_start as f32,
-                spec.line_end.max(spec.line_start + 1) as f32,
-            );
-            let alpha = if spec.is_bg { 0.85 } else { 1.0 };
-            let a_unsung = ctx.col(unsung_col, 0.8 * alpha);
-            let b_sung = ctx.col(sung_col, 1.0 * alpha);
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let (x0, x1) = run_ext.get(&raw.run).copied().unwrap_or((0.0, 0.0));
-                let b0 = x0 + edges.0 * (x1 - x0);
-                let b1 = x0 + edges.1 * (x1 - x0);
-                let paint = Paint {
-                    a: a_unsung,
-                    b: b_sung,
-                    sweep: [b0, b1],
-                    use_sweep: true,
-                    blur: 0.0,
-                };
-                if let Some(o) = &ctx.outline {
-                    let op = Paint {
-                        a: ctx.col(o.color, outline_alpha),
-                        b: ctx.col(o.color, outline_alpha),
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
-                        blur: 0.0,
-                    };
-                    for (dx, dy) in OUTLINE_DIRS {
-                        sets.under.push(quad(
-                            raw,
-                            &e,
-                            op,
-                            Transform::IDENTITY,
-                            (dx * o.dist, dy * o.dist),
-                        ));
-                    }
-                }
-                sets.regular
-                    .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
-            }
-        } else {
-            // Word / syllable level.
-            let spans = word_spans(spec.words);
+            // Line-synced lyrics: Better Lyrics reveals the line word by word
+            // (one word every 50ms), each word fading in over 330ms with a
+            // halo, a short wobble and the letter lift wave.
+            let spans = text_word_spans(spec.text);
             let spans3: Vec<(usize, usize, usize)> = spans
                 .iter()
                 .enumerate()
                 .map(|(i, (s, e))| (*s, *e, i))
                 .collect();
-            type PartSpan = (usize, usize, (u64, u64));
-            let part_spans_all: Vec<Vec<PartSpan>> = spec
-                .words
-                .iter()
-                .map(|w| {
-                    part_spans(w)
-                        .into_iter()
-                        .map(|(s, e, _, b, e2)| (s, e, (b, e2.max(b + 1))))
-                        .collect()
-                })
-                .collect();
             let glyph_word: Vec<Option<usize>> = shaped
                 .glyphs
                 .iter()
-                .map(|g| {
-                    let rel = g
-                        .start
-                        .saturating_sub(spans.first().map(|s| s.0).unwrap_or(0));
-                    find_span(&spans3, rel)
-                })
+                .map(|g| find_span(&spans3, g.start))
                 .collect();
-            // Extents per (run, word) and per (run, word, part).
             let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
-            let mut part_ext: HashMap<(usize, usize, usize), (f32, f32)> = HashMap::new();
             for (i, raw) in shaped.glyphs.iter().enumerate() {
                 let Some(e) = entries[i] else { continue };
                 let Some(widx) = glyph_word[i] else { continue };
@@ -1367,19 +1528,10 @@ impl SceneBuilder {
                     .or_insert((f32::MAX, f32::MIN));
                 ent.0 = ent.0.min(x0);
                 ent.1 = ent.1.max(x1);
-                let wstart = spans[widx].0;
-                let rel = raw.start.saturating_sub(wstart);
-                if let Some(pidx) = find_span(&part_spans_all[widx], rel) {
-                    let ent = part_ext
-                        .entry((raw.run, widx, pidx))
-                        .or_insert((f32::MAX, f32::MIN));
-                    ent.0 = ent.0.min(x0);
-                    ent.1 = ent.1.max(x1);
-                }
             }
-            let alpha = if spec.is_bg { 0.85 } else { 1.0 };
-            let a_unsung = ctx.col(unsung_col, 0.8 * alpha);
-            let b_sung = ctx.col(sung_col, 1.0 * alpha);
+            let a_unsung = ctx.col(spec.unsung, 0.8 * alpha_mul);
+            let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
+            let line_start = spec.line_start as f32;
             for (i, raw) in shaped.glyphs.iter().enumerate() {
                 let Some(e) = entries[i] else { continue };
                 let gx = (raw.x + e.left) as f32;
@@ -1394,6 +1546,137 @@ impl SceneBuilder {
                         use_sweep: false,
                         blur: 0.0,
                     };
+                    push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
+                    sets.regular
+                        .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
+                    continue;
+                };
+                let wstart = line_start + widx as f32 * anim::LINE_SYNCED_WORD_DELAY_MS;
+                let (dx_em, sx) = anim::wobble(t, wstart);
+                let (lift_em, _) = anim::letter_wave(t, wstart, anim::LETTER_WAVE_MS, false);
+                let (wx0, wx1) = word_ext
+                    .get(&(raw.run, widx))
+                    .copied()
+                    .unwrap_or((gx, gx + gw));
+                let tr = Transform {
+                    x_scale: sx,
+                    y_scale: 1.0,
+                    pivot_x: (wx0 + wx1) * 0.5,
+                    pivot_y: gy + gh,
+                    dx: dx_em * spec.font_px,
+                    lift_y: -lift_em * spec.font_px,
+                };
+                let filled = anim::fade_in(t, wstart);
+                let color = mix_rgba(a_unsung, b_sung, filled);
+                let paint = Paint {
+                    a: color,
+                    b: color,
+                    sweep: [0.0, 0.0],
+                    use_sweep: false,
+                    blur: 0.0,
+                };
+                push_outline(&mut sets, raw, &e, tr, outline_paint);
+                if spec.draw_glow && !spec.is_bg && filled > 0.01 {
+                    let gop = anim::glow_opacity(t, wstart, wstart);
+                    if gop > 0.015 {
+                        let sigma = spec.font_px * anim::GLOW_RADIUS_EM * 0.5;
+                        if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma) {
+                            let gp = Paint {
+                                a: ctx.col(spec.sung, gop * filled * alpha_mul),
+                                b: ctx.col(spec.sung, gop * filled * alpha_mul),
+                                sweep: [0.0, 0.0],
+                                use_sweep: false,
+                                blur: 0.0,
+                            };
+                            sets.glows.push(quad(raw, &ge, gp, tr, (0.0, 0.0)));
+                        }
+                    }
+                }
+                sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
+            }
+        } else {
+            // Word / syllable level (rich sync): per-part sweep, halo, wobble
+            // and staggered letter wave as in Better Lyrics.
+            let spans = word_spans(spec.words);
+            let spans3: Vec<(usize, usize, usize)> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, (s, e))| (*s, *e, i))
+                .collect();
+            let first_start = spans.first().map(|s| s.0).unwrap_or(0);
+            // (start, end, (start_ms, end_ms)) per timed part of each word.
+            type PartTiming = (usize, usize, (u64, u64));
+            let part_spans_all: Vec<Vec<PartTiming>> = spec
+                .words
+                .iter()
+                .map(|w| {
+                    part_spans(w)
+                        .into_iter()
+                        .map(|(s, e, _, b, e2)| (s, e, (b, e2)))
+                        .collect()
+                })
+                .collect();
+            let glyph_word: Vec<Option<usize>> = shaped
+                .glyphs
+                .iter()
+                .map(|g| {
+                    let rel = g.start.saturating_sub(first_start);
+                    find_span(&spans3, rel)
+                })
+                .collect();
+            let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
+            let mut part_ext: HashMap<(usize, usize, usize), (f32, f32)> = HashMap::new();
+            let mut part_letter_count: HashMap<(usize, usize), usize> = HashMap::new();
+            let mut letter_map: HashMap<(usize, usize, usize, usize), usize> = HashMap::new();
+            let mut glyph_letter: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
+            let mut glyph_part: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
+            for (i, raw) in shaped.glyphs.iter().enumerate() {
+                let Some(e) = entries[i] else { continue };
+                let Some(widx) = glyph_word[i] else { continue };
+                let x0 = (raw.x + e.left) as f32;
+                let x1 = x0 + e.w as f32;
+                let ent = word_ext
+                    .entry((raw.run, widx))
+                    .or_insert((f32::MAX, f32::MIN));
+                ent.0 = ent.0.min(x0);
+                ent.1 = ent.1.max(x1);
+                let wstart = spans[widx].0;
+                let rel = raw.start.saturating_sub(wstart);
+                let pidx = find_span(&part_spans_all[widx], rel).unwrap_or(0);
+                glyph_part[i] = Some(pidx);
+                let ent = part_ext
+                    .entry((raw.run, widx, pidx))
+                    .or_insert((f32::MAX, f32::MIN));
+                ent.0 = ent.0.min(x0);
+                ent.1 = ent.1.max(x1);
+                let lkey = (widx, pidx, raw.run, raw.start);
+                let count = part_letter_count.entry((widx, pidx)).or_insert(0);
+                let lidx = *letter_map.entry(lkey).or_insert_with(|| {
+                    let idx = *count;
+                    *count += 1;
+                    idx
+                });
+                glyph_letter[i] = Some(lidx);
+            }
+            let a_unsung = ctx.col(spec.unsung, 0.8 * alpha_mul);
+            let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
+            for (i, raw) in shaped.glyphs.iter().enumerate() {
+                let Some(e) = entries[i] else { continue };
+                let gx = (raw.x + e.left) as f32;
+                let gy = (raw.y - e.top) as f32;
+                let gw = e.w as f32;
+                let gh = e.h as f32;
+                let (Some(widx), Some(pidx), Some(lidx)) =
+                    (glyph_word[i], glyph_part[i], glyph_letter[i])
+                else {
+                    let paint = Paint {
+                        a: a_unsung,
+                        b: a_unsung,
+                        sweep: [0.0, 0.0],
+                        use_sweep: false,
+                        blur: 0.0,
+                    };
+                    push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
                     sets.regular
                         .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
                     continue;
@@ -1401,14 +1684,14 @@ impl SceneBuilder {
                 let w = &spec.words[widx];
                 let wstart = w.start_ms;
                 let wend = w.end_ms.max(wstart + 1);
-                let rel = raw.start.saturating_sub(spans[widx].0);
-                let pidx = find_span(&part_spans_all[widx], rel).unwrap_or(0);
-                let (_, _, (pstart, pend)) =
-                    part_spans_all[widx]
-                        .get(pidx)
-                        .copied()
-                        .unwrap_or((0, 1, (wstart, wend)));
-                let state = anim::part_state(t, pstart, pend);
+                let (pstart, pend) = part_spans_all[widx]
+                    .get(pidx)
+                    .map(|(_, _, (b, e2))| (*b, *e2))
+                    .unwrap_or((wstart, wend));
+                let pstart_f = pstart as f32;
+                let pend_f = pend as f32;
+                let p_dur = (pend_f - pstart_f).max(0.0);
+                let zero_dur = p_dur <= 0.0;
                 let (ax0, ax1) = part_ext
                     .get(&(raw.run, widx, pidx))
                     .copied()
@@ -1417,88 +1700,89 @@ impl SceneBuilder {
                     .get(&(raw.run, widx))
                     .copied()
                     .unwrap_or((gx, gx + gw));
-                let paint = match state {
-                    PartState::Past => Paint {
-                        a: b_sung,
-                        b: b_sung,
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
-                        blur: 0.0,
-                    },
-                    PartState::Upcoming => Paint {
+                let state = anim::part_state(t_ms, pstart, pend);
+                let (filled, sweep) = if zero_dur {
+                    (anim::fade_in(t, pstart_f), None)
+                } else {
+                    match state {
+                        PartState::Past => {
+                            // The sweep lasts 1.6× the part duration: it keeps
+                            // finishing the last letters after the part ended.
+                            let edges = anim::sweep_edges(t, pstart_f, pend_f);
+                            if edges.0 < 1.0 {
+                                let b0 = ax0 + edges.0 * (ax1 - ax0);
+                                let b1 = ax0 + edges.1 * (ax1 - ax0);
+                                (1.0, Some((b0, b1)))
+                            } else {
+                                (1.0, None)
+                            }
+                        }
+                        PartState::Upcoming => (0.0, None),
+                        PartState::Active => {
+                            let edges = anim::sweep_edges(t, pstart_f, pend_f);
+                            let b0 = ax0 + edges.0 * (ax1 - ax0);
+                            let b1 = ax0 + edges.1 * (ax1 - ax0);
+                            (0.0, Some((b0, b1)))
+                        }
+                    }
+                };
+                let paint = match sweep {
+                    Some((b0, b1)) => Paint {
                         a: a_unsung,
-                        b: a_unsung,
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
+                        b: b_sung,
+                        sweep: [b0, b1],
+                        use_sweep: true,
                         blur: 0.0,
                     },
-                    PartState::Active => {
-                        let edges = anim::sweep_edges(t as f32, pstart as f32, pend as f32);
-                        let b0 = ax0 + edges.0 * (ax1 - ax0);
-                        let b1 = ax0 + edges.1 * (ax1 - ax0);
+                    None => {
+                        let color = mix_rgba(a_unsung, b_sung, filled);
                         Paint {
-                            a: a_unsung,
-                            b: b_sung,
-                            sweep: [b0, b1],
-                            use_sweep: true,
+                            a: color,
+                            b: color,
+                            sweep: [0.0, 0.0],
+                            use_sweep: false,
                             blur: 0.0,
                         }
                     }
                 };
-                // Active word swell and lift.
-                let active_word = t >= wstart && t < wend;
-                let pulse = anim::pulse_intensity(t as f32, wstart as f32, (wend - wstart) as f32);
-                let mut wscale = anim::active_word_scale(t as f32, wstart as f32, wend as f32);
-                if !active_word && pulse < 0.01 {
-                    wscale = 1.0;
-                }
-                let lift =
-                    -spec.font_px * (0.040 * if active_word { 1.0 } else { pulse } + 0.015 * pulse);
-                let tr = if (wscale - 1.0).abs() > 0.0005 || lift < -0.01 {
-                    Transform {
-                        scale: wscale,
-                        pivot_x: (wx0 + wx1) * 0.5,
-                        pivot_y: gy + gh,
-                        lift_y: lift,
-                    }
-                } else {
-                    Transform::IDENTITY
+                let (dx_em, sx) = anim::wobble(t, pstart_f);
+                let letter_count = part_letter_count.get(&(widx, pidx)).copied().unwrap_or(1);
+                let long_note = p_dur > anim::LONG_NOTE_MS;
+                let (wave_start, wave_dur) =
+                    anim::letter_wave_timing(pstart_f, p_dur, lidx, letter_count, zero_dur);
+                let (lift_em, swell) = anim::letter_wave(t, wave_start, wave_dur, long_note);
+                let tr = Transform {
+                    x_scale: sx,
+                    y_scale: swell,
+                    pivot_x: (wx0 + wx1) * 0.5,
+                    pivot_y: gy + gh,
+                    dx: dx_em * spec.font_px,
+                    lift_y: -lift_em * spec.font_px,
                 };
-                if let Some(o) = &ctx.outline {
-                    let op = Paint {
-                        a: ctx.col(o.color, outline_alpha),
-                        b: ctx.col(o.color, outline_alpha),
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
-                        blur: 0.0,
-                    };
-                    for (dx, dy) in OUTLINE_DIRS {
-                        sets.under
-                            .push(quad(raw, &e, op, tr, (dx * o.dist, dy * o.dist)));
-                    }
-                }
-                // Glow of the word being sung / just sung.
-                if spec.draw_glow && !spec.is_bg && t >= wstart {
-                    let gop = anim::glow_opacity(t as f32, wstart as f32, wend as f32);
+                push_outline(&mut sets, raw, &e, tr, outline_paint);
+                if spec.draw_glow && !spec.is_bg {
+                    let gop = anim::glow_opacity(t, pstart_f, pend_f);
                     if gop > 0.015 {
-                        let strength = (gop / anim::GLOW_OPACITY).clamp(0.0, 1.0);
-                        let radius = spec.font_px * (0.045 + 0.07 * strength);
-                        let glow_paint = Paint {
-                            a: ctx.col(sung_col, 0.10 * strength),
-                            b: ctx.col(sung_col, 0.10 * strength),
-                            sweep: [0.0, 0.0],
-                            use_sweep: false,
-                            blur: 0.0,
+                        let coverage = match sweep {
+                            Some((b0, b1)) => {
+                                let cx = gx + gw * 0.5;
+                                let span = (b1 - b0).max(1.0);
+                                ((cx - b0) / span).clamp(0.0, 1.0)
+                            }
+                            None => filled,
                         };
-                        for (dx, dy) in GLOW_DIRS {
-                            let gq = quad(
-                                raw,
-                                &e,
-                                glow_paint,
-                                Transform::IDENTITY,
-                                (dx * radius, dy * radius),
-                            );
-                            sets.glows.push(gq);
+                        if coverage > 0.01 {
+                            let sigma = spec.font_px * anim::GLOW_RADIUS_EM * 0.5;
+                            if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma) {
+                                let gp = Paint {
+                                    a: ctx.col(spec.sung, gop * coverage * alpha_mul),
+                                    b: ctx.col(spec.sung, gop * coverage * alpha_mul),
+                                    sweep: [0.0, 0.0],
+                                    use_sweep: false,
+                                    blur: 0.0,
+                                };
+                                sets.glows.push(quad(raw, &ge, gp, tr, (0.0, 0.0)));
+                            }
                         }
                     }
                 }
@@ -1605,6 +1889,7 @@ impl SceneBuilder {
             return;
         }
         let synced = doc.sync.is_synced();
+        let doc_fp = doc_fingerprint(doc, doc.lines.len());
         // Instrumental gap?
         if synced {
             let gaps = doc.instrumental_gaps(
@@ -1624,6 +1909,7 @@ impl SceneBuilder {
                         pal.accent,
                     );
                 }
+                self.note_active_line(doc_fp, None, t as f32);
                 // Show the upcoming line dimmed underneath.
                 if let Some(next) = doc.lines.iter().find(|l| l.start_ms >= gap.end_ms) {
                     let size = base * 0.56;
@@ -1664,6 +1950,7 @@ impl SceneBuilder {
             Some(page)
         };
         let Some(idx) = active_idx else {
+            self.note_active_line(doc_fp, None, t as f32);
             // Before the first line: show it dimmed.
             let next = &doc.lines[0];
             let size = base * 0.7;
@@ -1695,6 +1982,7 @@ impl SceneBuilder {
         };
         let line = &doc.lines[idx];
         let next_line = doc.lines.get(idx + 1);
+        self.note_active_line(doc_fp, Some(idx), t as f32);
 
         let active_size = base;
         let next_size = base * 0.60;
@@ -1727,7 +2015,6 @@ impl SceneBuilder {
             text: &line.text,
             words: &line.words,
             line_start: line.start_ms,
-            line_end: line.end_ms,
             x: area.x,
             y,
             max_w: area.w,
@@ -1745,6 +2032,7 @@ impl SceneBuilder {
             t_ms: t,
             line_scale: 1.0,
             draw_glow: synced,
+            exit_fade: 0.0,
         };
         let h1 = self.draw_line(scene, ctx, &spec);
         y += h1;
@@ -1823,7 +2111,7 @@ impl SceneBuilder {
         text: &'a str,
         words: &'a [LyricWord],
         line_start: u64,
-        line_end: u64,
+        _line_end: u64,
         x: f32,
         y: f32,
         max_w: f32,
@@ -1843,7 +2131,6 @@ impl SceneBuilder {
             text,
             words,
             line_start,
-            line_end,
             x,
             y,
             max_w,
@@ -1861,6 +2148,7 @@ impl SceneBuilder {
             t_ms,
             line_scale,
             draw_glow: active,
+            exit_fade: 0.0,
         }
     }
 
@@ -1932,6 +2220,7 @@ impl SceneBuilder {
         single_center: bool,
         look: FocusLook,
         is_active: bool,
+        doc_fp: u64,
         t_ms: u64,
     ) {
         let pal = *ctx.palette;
@@ -1955,7 +2244,7 @@ impl SceneBuilder {
                 let synced = doc.sync.is_synced();
                 let active = is_active && synced;
                 let word_level = doc.sync.rank() >= SyncLevel::Word.rank();
-                let spec = self.line_spec(
+                let mut spec = self.line_spec(
                     ctx,
                     doc,
                     line,
@@ -1976,10 +2265,13 @@ impl SceneBuilder {
                     look.scale,
                     t_ms,
                 );
+                if !is_active {
+                    spec.exit_fade = self.exit_fade(doc_fp, row.line_idx, t_ms as f32);
+                }
                 let h1 = self.draw_line(scene, ctx, &spec);
                 if !line.background.is_empty() && !line.bg_text.is_empty() {
                     let bg_size = font_px * 0.62;
-                    let bg_spec = self.line_spec(
+                    let mut bg_spec = self.line_spec(
                         ctx,
                         doc,
                         line,
@@ -2000,6 +2292,9 @@ impl SceneBuilder {
                         look.scale,
                         t_ms,
                     );
+                    if !is_active {
+                        bg_spec.exit_fade = self.exit_fade(doc_fp, row.line_idx, t_ms as f32);
+                    }
                     self.draw_line(scene, ctx, &bg_spec);
                 }
             }
@@ -2049,6 +2344,11 @@ impl SceneBuilder {
             self.scroll.anim_start = t;
         }
         self.scroll.last_ms = t;
+        let active_lyric = active_row
+            .and_then(|i| rows.get(i))
+            .filter(|r| r.kind == RowKind::Lyric)
+            .map(|r| r.line_idx);
+        self.note_active_line(fp, active_lyric, t);
 
         let center = active_row.unwrap_or(0).min(rows.len() - 1);
         let gap = font_px * 0.42;
@@ -2084,11 +2384,7 @@ impl SceneBuilder {
                 };
                 let dur = anim::scroll_duration_ms(role, (*i as f32 - a as f32).abs());
                 let progress = ((t - self.scroll.anim_start) / dur).clamp(0.0, 1.0);
-                let easing = match role {
-                    ScrollRole::Active => Easing::SCROLL_ACTIVE,
-                    ScrollRole::Above => Easing::SCROLL_ABOVE,
-                    ScrollRole::Below => Easing::SCROLL_BELOW,
-                };
+                let easing = Easing::SCROLL_EASE;
                 let y_from = prev_tops
                     .as_ref()
                     .and_then(|v| v.iter().find(|(j, _)| j == i).map(|(_, r)| active_top + r))
@@ -2137,6 +2433,7 @@ impl SceneBuilder {
                     single_center,
                     look,
                     is_active,
+                    fp,
                     t_ms,
                 );
             }
@@ -2419,22 +2716,10 @@ const OUTLINE_DIRS: [(f32, f32); 8] = [
     (-0.707, -0.707),
 ];
 
-const GLOW_DIRS: [(f32, f32); 8] = [
-    (1.0, 0.0),
-    (-1.0, 0.0),
-    (0.0, 1.0),
-    (0.0, -1.0),
-    (0.707, 0.707),
-    (-0.707, 0.707),
-    (0.707, -0.707),
-    (-0.707, -0.707),
-];
-
 struct LineSpec<'a> {
     text: &'a str,
     words: &'a [LyricWord],
     line_start: u64,
-    line_end: u64,
     x: f32,
     y: f32,
     max_w: f32,
@@ -2452,6 +2737,9 @@ struct LineSpec<'a> {
     t_ms: u64,
     line_scale: f32,
     draw_glow: bool,
+    /// Remaining highlight (`1..0`) while the line fades out after leaving
+    /// the active state; `0` for normal lines.
+    exit_fade: f32,
 }
 
 fn line_align(doc: &LyricsDoc, line: &LyricLine, single_center: bool) -> Align {
@@ -2526,6 +2814,30 @@ mod tests {
         });
         doc.refresh_derived();
         doc
+    }
+
+    #[test]
+    fn gaussian_blur_spreads_and_keeps_mass() {
+        let mut plane = vec![0.0f32; 25];
+        plane[12] = 1.0;
+        let out = gaussian_blur(&plane, 5, 5, 1.0);
+        let sum_in: f32 = plane.iter().sum();
+        let sum_out: f32 = out.iter().sum();
+        assert!((sum_in - sum_out).abs() < 0.05, "sum={sum_out}");
+        assert!(out[12] < 1.0 && out[12] > 0.1, "center={}", out[12]);
+        // Symmetric in both directions.
+        assert!((out[11] - out[13]).abs() < 1e-4);
+        assert!((out[7] - out[17]).abs() < 1e-4);
+        assert!(out[11] > out[6]);
+    }
+
+    #[test]
+    fn line_synced_words_split_on_whitespace() {
+        let text = "  Let's  Dance tonight ";
+        let spans = text_word_spans(text);
+        let words: Vec<&str> = spans.iter().map(|(s, e)| &text[*s..*e]).collect();
+        assert_eq!(words, vec!["Let's", "Dance", "tonight"]);
+        assert!(text_word_spans("   ").is_empty());
     }
 
     #[test]
