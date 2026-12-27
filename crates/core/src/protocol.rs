@@ -1,0 +1,273 @@
+//! JSON-lines IPC protocol between the CLI / settings window and the daemon.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::cache::CacheStats;
+use crate::config::Config;
+use crate::model::{SourceCredit, SyncLevel};
+use crate::palette::Palette;
+use crate::providers::LyricsCandidate;
+
+/// Request sent by a client. The wire format is one JSON object per line:
+/// `{"id":1,"cmd":"toggle"}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    Ping,
+    /// Full state snapshot (also starts a subscription when `subscribe` is used).
+    Status,
+    Subscribe,
+    Toggle,
+    Show,
+    Hide,
+    /// Toggle edit mode (move/resize with the mouse, Escape leaves it).
+    Edit,
+    /// Shift the global offset by `delta_ms`.
+    Offset {
+        delta_ms: i32,
+    },
+    SetOffset {
+        ms: i32,
+    },
+    /// Shift the offset of the current track only.
+    TrackOffset {
+        delta_ms: i32,
+    },
+    SetTrackOffset {
+        ms: i32,
+    },
+    ResetTrackOffset,
+    StyleNext,
+    SetStyle {
+        style: String,
+    },
+    /// Apply the next candidate from the last manual search.
+    LyricsNext,
+    Search {
+        query: String,
+    },
+    PreviewCandidate {
+        candidate: Box<LyricsCandidate>,
+    },
+    Choose {
+        candidate: Box<LyricsCandidate>,
+    },
+    /// Import a local `.lrc` or `.ttml` file for the current track.
+    Import {
+        path: String,
+    },
+    /// Mark the current track as having no lyrics.
+    NoLyrics,
+    ClearLyricsOverride,
+    /// Replace the full configuration (used by the settings window for instant preview).
+    SetConfig {
+        config: Box<Config>,
+    },
+    ClearCache,
+    Players,
+    SelectPlayer {
+        id: String,
+    },
+    SetAutostart {
+        enabled: bool,
+    },
+    Diagnostics,
+    Quit,
+}
+
+/// Envelope for client requests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(flatten)]
+    pub command: Command,
+}
+
+/// Envelope for daemon replies. A `Reply` with `state` and no `id` is an event
+/// pushed to subscribed clients.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Box<StateSnapshot>>,
+}
+
+impl Reply {
+    pub fn ok(id: Option<u64>) -> Self {
+        Self {
+            id,
+            ok: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn ok_data(id: Option<u64>, data: Value) -> Self {
+        Self {
+            id,
+            ok: true,
+            data: Some(data),
+            ..Default::default()
+        }
+    }
+
+    pub fn err(id: Option<u64>, message: impl Into<String>) -> Self {
+        Self {
+            id,
+            ok: false,
+            error: Some(message.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn event(state: StateSnapshot) -> Self {
+        Self {
+            id: None,
+            ok: true,
+            state: Some(Box::new(state)),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrackView {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: Option<u64>,
+    pub art_url: Option<String>,
+    pub player: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LyricsView {
+    pub source: String,
+    pub source_label: String,
+    pub format: String,
+    pub sync: SyncLevel,
+    pub line_count: usize,
+    pub credit: Option<SourceCredit>,
+    pub instrumental_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PlayerInfo {
+    /// Unique id (`mpris:<bus name>` or `bluez:<object path>`).
+    pub id: String,
+    pub name: String,
+    pub bus: String,
+    /// Playback status: `playing`, `paused`, `stopped`.
+    pub status: String,
+    pub is_playing: bool,
+    /// True when this player drives the overlay.
+    pub selected: bool,
+    /// True when chosen manually in the settings.
+    pub is_preferred: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ShortcutStatus {
+    pub id: String,
+    pub description: String,
+    pub trigger: String,
+    pub bound: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PreviewView {
+    pub key: String,
+    pub text: String,
+    pub error: Option<String>,
+}
+
+/// Full daemon state, sent to the CLI and the settings window.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StateSnapshot {
+    pub track: Option<TrackView>,
+    pub playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub lyrics: Option<LyricsView>,
+    pub lyrics_error: Option<String>,
+    pub fetching: bool,
+    pub config: Config,
+    pub per_track_offset_ms: i32,
+    pub visible: bool,
+    pub edit_mode: bool,
+    pub overlay_error: Option<String>,
+    pub palette: Palette,
+    pub candidates: Vec<LyricsCandidate>,
+    pub searching: bool,
+    pub preview: Option<PreviewView>,
+    pub players: Vec<PlayerInfo>,
+    pub shortcuts: Vec<ShortcutStatus>,
+    pub cache: CacheStats,
+    pub autostart_installed: bool,
+    pub gpu: Option<String>,
+    /// Description of the remembered manual choice, when any.
+    pub manual_choice: Option<String>,
+}
+
+/// Path of the IPC socket, shared by client and server.
+pub fn socket_path() -> std::path::PathBuf {
+    crate::paths::Paths::discover().socket_file
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_serialize_as_flat_json() {
+        let req = Request {
+            id: Some(7),
+            command: Command::Offset { delta_ms: 50 },
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"cmd\":\"offset\""), "{json}");
+        assert!(json.contains("\"delta_ms\":50"));
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back.command, Command::Offset { delta_ms: 50 }));
+        assert_eq!(back.id, Some(7));
+
+        let back: Request = serde_json::from_str("{\"id\":1,\"cmd\":\"toggle\"}").unwrap();
+        assert!(matches!(back.command, Command::Toggle));
+    }
+
+    #[test]
+    fn set_config_roundtrip() {
+        let req = Request {
+            id: None,
+            command: Command::SetConfig {
+                config: Box::new(Config::default()),
+            },
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back.command, Command::SetConfig { .. }));
+    }
+
+    #[test]
+    fn reply_event_has_no_id() {
+        let ev = Reply::event(StateSnapshot::default());
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"state\""));
+        assert!(json.contains("\"ok\":true"));
+        let back: Reply = serde_json::from_str(&json).unwrap();
+        assert!(back.id.is_none());
+        assert!(back.state.is_some());
+        let err = Reply::err(Some(3), "nope");
+        assert!(!err.ok);
+        assert_eq!(err.error.as_deref(), Some("nope"));
+    }
+}
