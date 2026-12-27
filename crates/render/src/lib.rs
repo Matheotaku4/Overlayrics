@@ -10,7 +10,7 @@ pub mod scene;
 
 use anyhow::{anyhow, Result};
 use bytemuck::{Pod, Zeroable};
-use overlayrics_core::config::Style;
+use overlayrics_core::config::{AnimationStyle, Style};
 use overlayrics_core::model::SourceCredit;
 use overlayrics_core::palette::Palette;
 use overlayrics_core::{LyricsDoc, TrackInfo};
@@ -28,6 +28,8 @@ pub struct FrameRequest<'a> {
     /// Output scale factor (logical -> physical).
     pub scale: f32,
     pub style: Style,
+    /// Animation engine (Better Lyrics by default, Apple Music optional).
+    pub animation: AnimationStyle,
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
@@ -66,6 +68,7 @@ impl<'a> FrameRequest<'a> {
             height,
             scale,
             style,
+            animation: AnimationStyle::BetterLyrics,
             font_family: String::new(),
             font_size: 44.0,
             line_height: 1.25,

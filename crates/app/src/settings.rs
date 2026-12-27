@@ -13,6 +13,7 @@ use egui::{Color32, RichText};
 use overlayrics_core::config::{
     ColorMode, ColorsConfig, PositionPreset, ShortcutsConfig, Style, SHORTCUT_IDS, SOURCE_IDS,
 };
+use overlayrics_core::presets::{Preset, PresetGroup};
 use overlayrics_core::protocol::{socket_path, Command, Reply, Request, StateSnapshot};
 use overlayrics_core::providers::provider_label;
 
@@ -588,6 +589,31 @@ impl SettingsApp {
 
     fn appearance_tab(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
+        ui.strong("Préréglages");
+        ui.separator();
+        for group in PresetGroup::ALL {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{} :", group.label())).weak());
+                for preset in Preset::group_presets(group) {
+                    if ui
+                        .button(preset.label())
+                        .on_hover_text(preset.description())
+                        .clicked()
+                    {
+                        preset.apply(&mut self.config);
+                    }
+                }
+            });
+        }
+        ui.label(
+            RichText::new(format!(
+                "Animation active : {}. Le préréglage « Better Lyrics (par défaut) » est le réglage d’usine.",
+                self.config.overlay.animation.label()
+            ))
+            .weak(),
+        );
+
+        ui.add_space(10.0);
         ui.strong("Fond");
         ui.separator();
         ui.checkbox(

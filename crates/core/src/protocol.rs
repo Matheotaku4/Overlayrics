@@ -42,6 +42,12 @@ pub enum Command {
     SetStyle {
         style: String,
     },
+    /// Apply a named appearance preset (`better_lyrics`, `apple_music`,
+    /// `size_small`, `size_normal`, `size_large`, `opacity_normal`,
+    /// `opacity_light`, `opacity_none`, `minimal`).
+    SetPreset {
+        preset: String,
+    },
     /// Apply the next candidate from the last manual search.
     LyricsNext,
     Search {
@@ -276,6 +282,25 @@ mod tests {
 
         let back: Request = serde_json::from_str("{\"id\":1,\"cmd\":\"toggle\"}").unwrap();
         assert!(matches!(back.command, Command::Toggle));
+    }
+
+    #[test]
+    fn set_preset_roundtrip() {
+        let req: Request =
+            serde_json::from_str("{\"cmd\":\"set_preset\",\"preset\":\"minimal\"}").unwrap();
+        match req.command {
+            Command::SetPreset { preset } => assert_eq!(preset, "minimal"),
+            other => panic!("mauvaise commande : {other:?}"),
+        }
+        let req = Request {
+            id: Some(2),
+            command: Command::SetPreset {
+                preset: "better_lyrics".into(),
+            },
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"cmd\":\"set_preset\""), "{json}");
+        assert!(json.contains("\"preset\":\"better_lyrics\""), "{json}");
     }
 
     #[test]

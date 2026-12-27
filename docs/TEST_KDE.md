@@ -117,14 +117,15 @@ overlayrics status
   - `paroles : <source> · <format> · N lignes` (par exemple `LRCLIB · LRC enrichi`, `Unison · TTML`, `Better Lyrics API · TTML`) ;
   - ou `paroles : recherche en cours…`, puis `Aucune source n'a trouvé de paroles…` / une erreur réseau par source.
 - Terminal 1 : `nouveau morceau`, `recherche automatique des paroles`, puis `paroles chargées` et/ou `paroles trouvées dans le cache`, `pochette récupérée`.
-- Écran : l'overlay affiche titre + artiste en en-tête, les paroles se remplacent aux lignes « En attente… ». Pendant la lecture :
-  - la ligne active est dans la couleur d'accent (blanc par défaut) : les mots pas encore chantés restent à 40 % d'opacité et chaque mot passe à pleine opacité avec un balayage progressif à bord doux (0,5 em de la police) ; le mot chanté monte doucement de 0,05 em et garde sa hauteur ;
-  - un mot tenu (au moins 1 s, 2 à 7 lettres, ou toute longueur en japonais, coréen ou chinois) reçoit l'emphase : chaque lettre s'élève et grossit en cascade (jusqu'à +12 %) avec un halo, puis retombe ; le dernier mot de la ligne a un effet renforcé ;
-  - si la source est synchronisée ligne (LRC simple, comme « Let's Dance »), les instants des mots sont estimés par le nombre de syllabes sur la durée de la ligne : le balayage est le même que pour une source mot à mot ;
-  - dans les styles Défilement et Panneau latéral, la ligne qui cesse d'être active s'éteint en fondu sur 400 ms pendant que le défilement, par ressort amorti, amène la suivante et la place à 35 % de la hauteur en Défilement (40 % en Panneau latéral) ;
-  - les autres lignes sont atténuées de part et d'autre (60 % au plus proche, puis 42, 30, 20, 14 %), floutées de 1 à 5 px (à l'échelle de la police) et à 97 % d'échelle ; au changement de ligne, l'opacité, le flou et l'échelle glissent vers leur nouvelle valeur en 400 ms ;
+- Écran : l'overlay affiche titre + artiste en en-tête, les paroles se remplacent aux lignes « En attente… ». L'animation par défaut est **Better Lyrics** : pendant la lecture :
+  - la ligne active est mise en avant (échelle 1,0 contre 0,95 pour les autres) ; chaque mot est balayé progressivement avec un bord doux ; les mots pas encore chantés sont plus discrets, les mots chantés prennent la couleur d'accent ;
+  - un mot tenu reçoit un halo bref et une vague de lettres en cascade (soulèvement puis retombée) ; une note longue (au moins 1,5 s) grossit légèrement ; le mot actif ondule un peu ;
+  - ligne terminée : fondu de sortie de 500 ms ; nouvelle ligne : fondu d'entrée de 330 ms ;
+  - si la source est synchronisée ligne (LRC simple, comme « Let's Dance »), la ligne se révèle mot par mot (un mot toutes les 50 ms), chacun en fondu sur 330 ms avec halo, courte oscillation et vague de lettres ;
+  - dans les styles Défilement et Panneau latéral, le défilement est chronométré avec une courbe douce (825 ms pour la ligne active) et place la ligne active à 37 % de la hauteur en Défilement (40 % en Panneau latéral) ; les lignes voisines sont à 90 / 73 / 48 / 25 % d'opacité avec l'échelle 0,95 pour les lignes inactives et un flou de 0 / 0,4 / 1 px ; au changement de ligne, la nouvelle ligne active grandit de 0,95 à 1,0 et l'ancienne revient à 0,95 en 166 ms ; les lignes déjà chantées ont une opacité remplacée par 0,78 (à une ligne) puis 0,45 (à deux lignes) ;
   - les lignes inactives sont plus discrètes ; le crédit de la source apparaît en bas ;
   - des points animés apparaissent pendant les passages instrumentaux (trous de plusieurs secondes).
+- Pour comparer, active l'animation **Apple Music** (`overlayrics preset apple_music`, ou onglet **Apparence**) : balayage à bord doux de 0,5 em, ligne active dans la couleur d'accent, mots pas encore chantés à 40 %, mot chanté qui monte de 0,05 em, mot tenu (au moins 1 s) dont chaque lettre s'élève et grossit en cascade avec un halo, lignes voisines atténuées (60, 42, 30, 20, 14 %) et floutées (1 à 5 px), fondu de sortie de 400 ms et défilement par ressort amorti. `overlayrics preset better_lyrics` remet l'animation par défaut.
 - Pause → l'affichage se fige. Reprise → il continue. Avance/retour rapide dans le lecteur → les paroles se recalent (saut direct pour un grand déplacement, ajustement doux pour un petit écart).
 - Morceau suivant → nouvelles paroles automatiquement, nouvelle pochette.
 
@@ -143,6 +144,34 @@ overlayrics reset-track-offset
 
 ---
 
+## Étape 3 bis — Préréglages : Better Lyrics par défaut, tailles, opacités, Minimal (jeu)
+
+```bash
+overlayrics preset                                  # liste les préréglages par groupe
+overlayrics preset minimal                          # petites paroles sans fond pour un jeu
+overlayrics preset size_large
+overlayrics preset opacity_light
+overlayrics preset opacity_none                     # overlay opaque, aucun fond
+overlayrics preset opacity_normal
+overlayrics preset size_normal
+overlayrics preset apple_music                      # animation facultative
+overlayrics preset better_lyrics                    # retour au préréglage par défaut
+overlayrics status
+overlayrics show-config | grep -E "animation|font_size|background|show_track_info|show_cover|outline_width"
+```
+
+**À observer**
+
+- `overlayrics preset` liste 9 préréglages en trois groupes (Animation : `better_lyrics`, `apple_music` ; Taille : `size_small`, `size_normal`, `size_large` ; Opacité : `opacity_normal`, `opacity_light`, `opacity_none`, `minimal`) et rappelle que **Better Lyrics (par défaut)** est le préréglage d'usine. Un nom inconnu (`overlayrics preset nope`) est refusé avec un message clair et le code de sortie 1.
+- Chaque commande répond `Préréglage appliqué : … · animation : …` et `overlayrics status` affiche la ligne `animation : … · texte … px · fond …`.
+- **Minimal (jeu)** : les paroles passent à 26 px avec un interligne serré, **aucun fond** (ni panneau, ni coins arrondis), un contour renforcé (2,5 px) pour rester lisibles sur l'image du jeu, plus de titre ni de pochette (crédit et points instrumentaux conservés). `show-config` montre `background = false`, `background_opacity = 0.0`, `radius = 0.0`, `outline_width = 2.5`, `show_track_info = false`, `show_cover = false`. Pour voir la liste en JSON : `overlayrics --json preset`.
+- Lance un jeu en plein écran (ou une vidéo) avec le préréglage Minimal : les petites paroles blanches contourées restent lisibles en bas de l'écran sans masquer l'image par un panneau sombre, et les clics passent à travers.
+- `size_small` / `size_normal` / `size_large` changent la taille du texte (30 / 44 / 60 px) ; `opacity_normal` / `opacity_light` / `opacity_none` changent l'opacité de l'overlay et du fond (97 % / 42 %, 90 % / 22 %, 100 % / 0 %).
+- `apple_music` et `better_lyrics` changent l'animation des paroles sans toucher à la taille ni au fond.
+- Après `overlayrics quit` puis `overlayrics run`, le dernier préréglage appliqué est toujours là (les préréglages modifient la configuration enregistrée ; aucun état caché).
+
+---
+
 ## Étape 4 — Les trois styles
 
 ```bash
@@ -157,7 +186,7 @@ overlayrics style          # style suivant (sans argument)
 | Style | Taille par défaut | Aspect attendu |
 | --- | --- | --- |
 | `karaoke` | 920 × 200 | 1 à 2 lignes, discret, en bas au centre |
-| `scroll` | 760 × 440 | 3 à 5 lignes, la ligne active reste au centre et les autres défilent avec un ressort amorti (style Apple Music) |
+| `scroll` | 760 × 440 | 3 à 5 lignes, la ligne active reste vers le haut (37 %) et les autres défilent avec l'animation Better Lyrics (ou le ressort amorti si `overlayrics preset apple_music`) |
 | `panel` | 660 × 580 | panneau latéral : pochette en haut, titre, artiste, puis les paroles |
 
 En style `panel`, vérifie que la pochette s'affiche (celle du lecteur, sinon récupérée en ligne en quelques secondes — ligne `pochette récupérée` dans le journal). Vérifie aussi que les couleurs d'accent (texte chanté, texte non chanté, chœurs, halo) suivent la pochette en mode automatique ; le fond, lui, reste la couleur sombre configurée (`colors.background`).
@@ -227,6 +256,10 @@ Teste ensuite chaque raccourci :
 | `LOGO+SHIFT+F7` | style suivant (Karaoké → Défilement → Panneau → Karaoké) |
 | `LOGO+SHIFT+F8` | paroles suivantes (change de candidat parmi les alternatives) |
 
+**Reprise automatique** : si le portail refuse la liaison (par exemple une fenêtre de confirmation KDE annulée) ou ferme le flux, le journal affiche l'erreur puis une nouvelle tentative toutes les 5 s ; `diagnostics` et l'onglet **Raccourcis** montrent l'état à jour. Laisse tourner quelques secondes après avoir accepté la confirmation KDE : la liaison doit se rétablir sans relancer le démon.
+
+**Changement de déclencheur** : dans l'onglet **Raccourcis** des réglages, remplace `LOGO+SHIFT+F9` par `LOGO+SHIFT+F6` puis valide. Le démon relie aussitôt la nouvelle combinaison (l'ancienne est abandonnée, même si elle apparaît encore un instant dans les réglages système KDE) ; teste `LOGO+SHIFT+F6`, puis remets `LOGO+SHIFT+F9`.
+
 **Si un raccourci ne réagit pas** : vérifie d'abord que `~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop` existe (étape 0), puis note le message d'erreur éventuel dans `diagnostics` (`shortcuts[].error`) et si KDE a affiché une fenêtre de confirmation. En attendant, les commandes CLI (`overlayrics toggle`, `overlayrics edit`, `overlayrics offset +50`, `overlayrics next`, `overlayrics style`) remplissent les mêmes fonctions.
 
 ---
@@ -240,7 +273,7 @@ overlayrics settings
 **À observer** : une fenêtre `Overlayrics — Réglages` s'ouvre (thème sombre). En-tête : `● démon connecté`, le morceau en cours, les boutons `Masquer / Afficher l'overlay` et `Mode édition`. Les modifications doivent s'appliquer **immédiatement** à l'overlay, sans bouton « Appliquer ».
 
 - **Général** : change le style → l'overlay change de forme tout de suite. Teste position (préréglages), marges, taille personnalisée, police, taille du texte, interligne, opacité, limite d'images par seconde, masquer en pause / sans paroles, décalage global ±50, décalage du morceau ±50, lecteur préféré (la liste des lecteurs détectés doit apparaître ; choisis « Automatique » pour revenir).
-- **Apparence** : fond, opacité du fond, rayon des coins, contour et épaisseur, afficher ou masquer titre, crédit, points instrumentaux, pochette. Chaque case doit se voir tout de suite sur l'overlay.
+- **Apparence** : en tête, la section **Préréglages** propose des boutons pour chaque groupe (Animation : `Better Lyrics (par défaut)`, `Apple Music` ; Taille : `Petit (30 px)`, `Normal (44 px)`, `Grand (60 px)` ; Opacité : `Normale (fond 42 %)`, `Légère (fond 22 %)`, `Sans fond (0 %)` ; `Minimal (jeu)`), avec le libellé `Animation active : …`. Clique `Minimal (jeu)` → le fond disparaît, le texte devient petit, le titre et la pochette s'effacent ; clique `Better Lyrics (par défaut)` → tout revient au réglage d'usine. Plus bas : fond, opacité du fond, rayon des coins, contour et épaisseur, afficher ou masquer titre, crédit, points instrumentaux, pochette. Chaque case doit se voir tout de suite sur l'overlay.
 - **Couleurs** : mode Automatique (palette de la pochette) / Personnalisé. Passe en Personnalisé, change l'accent et la couleur du texte chanté : l'overlay suit immédiatement. `Couleurs par défaut` restaure les réglages.
 - **Sources & paroles** :
   - active/désactive une source, réordonne avec ▲ ▼ ;
@@ -254,7 +287,7 @@ overlayrics settings
   - `Pas de paroles pour ce morceau` : l'overlay affiche `Pas de paroles pour ce morceau` (ou se masque si l'option « masquer sans paroles » est cochée).
   - `Oublier le choix manuel` : l'overlay reprend la recherche automatique.
 - **Raccourcis** : décoche « Activer les raccourcis globaux » → les raccourcis ne réagissent plus et l'onglet affiche `désactivé` ; recoche → ils se relient à nouveau. Change un déclencheur (ex. `LOGO+SHIFT+F6` pour `toggle`), puis appuie sur `Entrée` ou clique ailleurs dans la fenêtre → l'état `lié : …` se met à jour et la nouvelle combinaison fonctionne.
-- **Mises à jour** : l'onglet affiche la version installée (`0.3.0`), la dernière version publiée et la date de la dernière vérification (la vérification automatique a lieu au démarrage). `Vérifier maintenant` interroge GitHub sans rien installer : le message doit indiquer soit `Overlayrics est à jour (version 0.3.0)`, soit `Mise à jour X.Y.Z disponible`. Si une version plus récente est publiée (après le tag `vX.Y.Z` et la fin du workflow de release), `Installer la mise à jour` télécharge l'archive, vérifie `SHA256SUMS`, remplace l'exécutable puis active `Redémarrer Overlayrics` ; le redémarrage relance le démon avec la nouvelle version (vérifie `overlayrics --version`). En CLI : `overlayrics update --check`, puis `overlayrics update` et `overlayrics restart` si une version est disponible. Décoche « Rechercher les nouvelles versions automatiquement » → `overlayrics show-config | grep -A1 '\[update\]'` montre `auto = false` et aucune vérification automatique ne part au démarrage suivant.
+- **Mises à jour** : l'onglet affiche la version installée (`0.4.0`), la dernière version publiée et la date de la dernière vérification (la vérification automatique a lieu au démarrage). `Vérifier maintenant` interroge GitHub sans rien installer : le message doit indiquer soit `Overlayrics est à jour (version 0.4.0)`, soit `Mise à jour X.Y.Z disponible`. Si une version plus récente est publiée (après le tag `vX.Y.Z` et la fin du workflow de release), `Installer la mise à jour` télécharge l'archive, vérifie `SHA256SUMS`, remplace l'exécutable puis active `Redémarrer Overlayrics` ; le redémarrage relance le démon avec la nouvelle version (vérifie `overlayrics --version`). En CLI : `overlayrics update --check`, puis `overlayrics update` et `overlayrics restart` si une version est disponible. Décoche « Rechercher les nouvelles versions automatiquement » → `overlayrics show-config | grep -A1 '\[update\]'` montre `auto = false` et aucune vérification automatique ne part au démarrage suivant.
 - **Cache & diagnostic** : statistiques du cache, `Vider le cache des paroles` (les choix manuels et décalages sont conservés), GPU, état de l'overlay, liste des lecteurs détectés.
 - Ferme la fenêtre : l'overlay continue de fonctionner. Rouvre-la : les valeurs sont toujours là. Puis :
   ```bash

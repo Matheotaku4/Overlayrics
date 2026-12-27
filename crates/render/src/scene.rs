@@ -6,9 +6,11 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
-use overlayrics_core::anim::{self, FocusConfig, FocusLook};
+use overlayrics_core::anim::{
+    self, focus_side_adjust, Easing, FocusConfig, FocusLook, PartState, ScrollRole,
+};
 use overlayrics_core::color::Rgba;
-use overlayrics_core::config::Style;
+use overlayrics_core::config::{AnimationStyle, Style};
 use overlayrics_core::model::{LyricLine, LyricWord, LyricsDoc, SyncLevel};
 use overlayrics_core::palette::Palette;
 
@@ -464,16 +466,23 @@ fn find_span<T>(spans: &[(usize, usize, T)], pos: usize) -> Option<usize> {
         .or_else(|| spans.iter().rposition(|(s, _, _)| pos >= *s))
 }
 
-/// Spring-driven scroll state: `pos` is the screen-space top of the active
-/// row and `vel` its velocity in pixels per second.
+/// Scroll state shared by both animation engines. Better Lyrics uses `prev`
+/// and `anim_start` for its timed row glides; Apple Music uses the spring
+/// (`pos`, `vel`) and the fractional focus position. `animation` resets the
+/// state when the user switches engine.
 #[derive(Clone, Copy, Default)]
 struct ScrollState {
     fingerprint: u64,
+    animation: Option<AnimationStyle>,
     active: Option<usize>,
-    pos: f32,
-    vel: f32,
     last_ms: f32,
     initialized: bool,
+    // Better Lyrics: timed glide from the previous active row.
+    prev: Option<usize>,
+    anim_start: f32,
+    // Apple Music: spring position/velocity and focus glide.
+    pos: f32,
+    vel: f32,
     /// Fractional row index of the visual focus. It glides from the old
     /// active row to the new one over [`anim::APPLE_FOCUS_TRANSITION_MS`], so
     /// each row's opacity, blur and scale transition smoothly.
@@ -636,7 +645,6 @@ pub struct SceneBuilder {
     reset_requested: bool,
     scroll: ScrollState,
     highlight: HighlightTrack,
-    focus: FocusConfig,
 }
 
 impl SceneBuilder {
@@ -660,7 +668,6 @@ impl SceneBuilder {
             reset_requested: false,
             scroll: ScrollState::default(),
             highlight: HighlightTrack::default(),
-            focus: FocusConfig::default(),
         }
     }
 
@@ -686,9 +693,9 @@ impl SceneBuilder {
         }
     }
 
-    /// Remaining highlight (`1..0`) of a line that stopped being active less
-    /// than 400 ms ago.
-    fn exit_fade(&self, doc_fp: u64, line_idx: usize, t_ms: f32) -> f32 {
+    /// Remaining highlight (`1..0`) of a line that stopped being active:
+    /// 400 ms ease-out in Apple Music, 500 ms ease in Better Lyrics.
+    fn exit_fade(&self, doc_fp: u64, line_idx: usize, t_ms: f32, animation: AnimationStyle) -> f32 {
         let hl = &self.highlight;
         if !hl.valid || hl.doc_fp != doc_fp || hl.prev != Some(line_idx) {
             return 0.0;
@@ -696,7 +703,11 @@ impl SceneBuilder {
         if t_ms < hl.prev_left_ms {
             return 0.0;
         }
-        anim::exit_fade(t_ms - hl.prev_left_ms)
+        let elapsed = t_ms - hl.prev_left_ms;
+        match animation {
+            AnimationStyle::BetterLyrics => anim::fade_out(elapsed),
+            AnimationStyle::AppleMusic => anim::exit_fade(elapsed),
+        }
     }
 
     /// Build one frame. Retries once if the glyph atlas filled up.
@@ -1149,7 +1160,7 @@ impl SceneBuilder {
         let h = height as f32;
         let g = req.opacity.clamp(0.05, 1.0);
         let palette = &req.palette;
-        let focus = self.focus.clone();
+        let focus = FocusConfig::for_animation(req.animation);
         let outline = if req.outline && !req.font_family.is_empty() || req.outline {
             let light_text = palette.unsung.luminance() > 0.45 || palette.accent.luminance() > 0.45;
             let color = if light_text {
@@ -1578,7 +1589,12 @@ impl SceneBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_line(&mut self, scene: &mut Scene, ctx: &Ctx<'_, '_>, spec: &LineSpec<'_>) -> f32 {
+    fn draw_line_apple(
+        &mut self,
+        scene: &mut Scene,
+        ctx: &Ctx<'_, '_>,
+        spec: &LineSpec<'_>,
+    ) -> f32 {
         let shaped = self.shape_text(
             spec.text,
             spec.font_px,
@@ -1955,6 +1971,399 @@ impl SceneBuilder {
                     emphasis_state,
                     alpha_mul,
                 );
+                sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
+            }
+        }
+
+        if (spec.line_scale - 1.0).abs() > 0.0005 {
+            let cx = spec.x + shaped.width * 0.5;
+            let cy = spec.y + height * 0.5;
+            scale_quads(&mut sets.under, spec.line_scale, cx, cy);
+            scale_quads(&mut sets.glows, spec.line_scale, cx, cy);
+            scale_quads(&mut sets.regular, spec.line_scale, cx, cy);
+        }
+        sets.flush(&mut scene.glyphs);
+        height
+    }
+
+    /// Draw one lyric line with the selected animation engine.
+    fn draw_line(&mut self, scene: &mut Scene, ctx: &Ctx<'_, '_>, spec: &LineSpec<'_>) -> f32 {
+        match ctx.req.animation {
+            AnimationStyle::BetterLyrics => self.draw_line_blyrics(scene, ctx, spec),
+            AnimationStyle::AppleMusic => self.draw_line_apple(scene, ctx, spec),
+        }
+    }
+
+    /// Better Lyrics default theme: line-synced words fade in one word every
+    /// 50 ms with a halo, a wobble and the letter lift wave; word-timed parts
+    /// sweep, glow, wobble and stagger their letters.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line_blyrics(
+        &mut self,
+        scene: &mut Scene,
+        ctx: &Ctx<'_, '_>,
+        spec: &LineSpec<'_>,
+    ) -> f32 {
+        let shaped = self.shape_text(
+            spec.text,
+            spec.font_px,
+            spec.weight,
+            ctx.family,
+            ctx.lh,
+            spec.max_w,
+            spec.align,
+            spec.x,
+            spec.y,
+        );
+        let height = shaped.height.max(spec.font_px * 1.05);
+        if shaped.glyphs.is_empty() {
+            return height;
+        }
+        let t_ms = spec.t_ms;
+        let t = t_ms as f32;
+        let entries: Vec<Option<AtlasEntry>> = shaped
+            .glyphs
+            .iter()
+            .map(|g| self.ensure_glyph(&g.cache_key))
+            .collect();
+
+        let word_highlight =
+            spec.active && spec.synced && spec.word_level && !spec.words.is_empty();
+        let line_highlight = spec.active && spec.synced && !word_highlight;
+        let alpha_mul = if spec.is_bg { 0.85 } else { 1.0 };
+
+        let mut sets = EmitSets::default();
+        let outline_alpha = if spec.active {
+            0.6
+        } else {
+            0.6 * spec.focus_opacity
+        };
+        let outline_paint = ctx.outline.as_ref().map(|o| {
+            (
+                Paint {
+                    a: ctx.col(o.color, outline_alpha),
+                    b: ctx.col(o.color, outline_alpha),
+                    sweep: [0.0, 0.0],
+                    use_sweep: false,
+                    blur: 0.0,
+                },
+                o.dist,
+            )
+        });
+
+        if !word_highlight && !line_highlight {
+            // Inactive or plain line: uniform text. A line that just stopped
+            // being active blends from the highlight colour back to the
+            // resting colour over 500ms.
+            let base_alpha = if spec.active {
+                0.9
+            } else {
+                0.88 * spec.focus_opacity.clamp(0.0, 1.0)
+            } * alpha_mul;
+            let base = ctx.col(spec.unsung, base_alpha);
+            let color = if spec.exit_fade > 0.0 {
+                let sung = ctx.col(spec.sung, spec.focus_opacity.clamp(0.6, 1.0) * alpha_mul);
+                mix_rgba(base, sung, spec.exit_fade)
+            } else {
+                base
+            };
+            let paint = Paint {
+                a: color,
+                b: color,
+                sweep: [0.0, 0.0],
+                use_sweep: false,
+                blur: if spec.active { 0.0 } else { spec.blur },
+            };
+            for (i, raw) in shaped.glyphs.iter().enumerate() {
+                let Some(e) = entries[i] else { continue };
+                push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
+                sets.regular
+                    .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
+            }
+        } else if line_highlight {
+            // Line-synced lyrics: Better Lyrics reveals the line word by word
+            // (one word every 50ms), each word fading in over 330ms with a
+            // halo, a short wobble and the letter lift wave.
+            let spans = text_word_spans(spec.text);
+            let spans3: Vec<(usize, usize, usize)> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, (s, e))| (*s, *e, i))
+                .collect();
+            let glyph_word: Vec<Option<usize>> = shaped
+                .glyphs
+                .iter()
+                .map(|g| find_span(&spans3, g.start))
+                .collect();
+            let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
+            for (i, raw) in shaped.glyphs.iter().enumerate() {
+                let Some(e) = entries[i] else { continue };
+                let Some(widx) = glyph_word[i] else { continue };
+                let x0 = (raw.x + e.left) as f32;
+                let x1 = x0 + e.w as f32;
+                let ent = word_ext
+                    .entry((raw.run, widx))
+                    .or_insert((f32::MAX, f32::MIN));
+                ent.0 = ent.0.min(x0);
+                ent.1 = ent.1.max(x1);
+            }
+            let a_unsung = ctx.col(spec.unsung, 0.8 * alpha_mul);
+            let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
+            let line_start = spec.line_start as f32;
+            for (i, raw) in shaped.glyphs.iter().enumerate() {
+                let Some(e) = entries[i] else { continue };
+                let gx = (raw.x + e.left) as f32;
+                let gy = (raw.y - e.top) as f32;
+                let gw = e.w as f32;
+                let gh = e.h as f32;
+                let Some(widx) = glyph_word[i] else {
+                    let paint = Paint {
+                        a: a_unsung,
+                        b: a_unsung,
+                        sweep: [0.0, 0.0],
+                        use_sweep: false,
+                        blur: 0.0,
+                    };
+                    push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
+                    sets.regular
+                        .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
+                    continue;
+                };
+                let wstart = line_start + widx as f32 * anim::LINE_SYNCED_WORD_DELAY_MS;
+                let (dx_em, sx) = anim::wobble(t, wstart);
+                let (lift_em, _) = anim::letter_wave(t, wstart, anim::LETTER_WAVE_MS, false);
+                let (wx0, wx1) = word_ext
+                    .get(&(raw.run, widx))
+                    .copied()
+                    .unwrap_or((gx, gx + gw));
+                let tr = Transform {
+                    x_scale: sx,
+                    y_scale: 1.0,
+                    pivot_x: (wx0 + wx1) * 0.5,
+                    pivot_y: gy + gh,
+                    dx: dx_em * spec.font_px,
+                    lift_y: -lift_em * spec.font_px,
+                };
+                let filled = anim::fade_in(t, wstart);
+                let color = mix_rgba(a_unsung, b_sung, filled);
+                let paint = Paint {
+                    a: color,
+                    b: color,
+                    sweep: [0.0, 0.0],
+                    use_sweep: false,
+                    blur: 0.0,
+                };
+                push_outline(&mut sets, raw, &e, tr, outline_paint);
+                if spec.draw_glow && !spec.is_bg && filled > 0.01 {
+                    let gop = anim::glow_opacity(t, wstart, wstart);
+                    if gop > 0.015 {
+                        let sigma = spec.font_px * anim::GLOW_RADIUS_EM * 0.5;
+                        if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma) {
+                            let gp = Paint {
+                                a: ctx.col(spec.sung, gop * filled * alpha_mul),
+                                b: ctx.col(spec.sung, gop * filled * alpha_mul),
+                                sweep: [0.0, 0.0],
+                                use_sweep: false,
+                                blur: 0.0,
+                            };
+                            sets.glows.push(quad(raw, &ge, gp, tr, (0.0, 0.0)));
+                        }
+                    }
+                }
+                sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
+            }
+        } else {
+            // Word / syllable level (rich sync): per-part sweep, halo, wobble
+            // and staggered letter wave as in Better Lyrics.
+            let spans = word_spans(spec.words);
+            let spans3: Vec<(usize, usize, usize)> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, (s, e))| (*s, *e, i))
+                .collect();
+            let first_start = spans.first().map(|s| s.0).unwrap_or(0);
+            // (start, end, (start_ms, end_ms)) per timed part of each word.
+            type PartTiming = (usize, usize, (u64, u64));
+            let part_spans_all: Vec<Vec<PartTiming>> = spec
+                .words
+                .iter()
+                .map(|w| {
+                    part_spans(w)
+                        .into_iter()
+                        .map(|(s, e, _, b, e2)| (s, e, (b, e2)))
+                        .collect()
+                })
+                .collect();
+            let glyph_word: Vec<Option<usize>> = shaped
+                .glyphs
+                .iter()
+                .map(|g| {
+                    let rel = g.start.saturating_sub(first_start);
+                    find_span(&spans3, rel)
+                })
+                .collect();
+            let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
+            let mut part_ext: HashMap<(usize, usize, usize), (f32, f32)> = HashMap::new();
+            let mut part_letter_count: HashMap<(usize, usize), usize> = HashMap::new();
+            let mut letter_map: HashMap<(usize, usize, usize, usize), usize> = HashMap::new();
+            let mut glyph_letter: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
+            let mut glyph_part: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
+            for (i, raw) in shaped.glyphs.iter().enumerate() {
+                let Some(e) = entries[i] else { continue };
+                let Some(widx) = glyph_word[i] else { continue };
+                let x0 = (raw.x + e.left) as f32;
+                let x1 = x0 + e.w as f32;
+                let ent = word_ext
+                    .entry((raw.run, widx))
+                    .or_insert((f32::MAX, f32::MIN));
+                ent.0 = ent.0.min(x0);
+                ent.1 = ent.1.max(x1);
+                let wstart = spans[widx].0;
+                let rel = raw.start.saturating_sub(wstart);
+                let pidx = find_span(&part_spans_all[widx], rel).unwrap_or(0);
+                glyph_part[i] = Some(pidx);
+                let ent = part_ext
+                    .entry((raw.run, widx, pidx))
+                    .or_insert((f32::MAX, f32::MIN));
+                ent.0 = ent.0.min(x0);
+                ent.1 = ent.1.max(x1);
+                let lkey = (widx, pidx, raw.run, raw.start);
+                let count = part_letter_count.entry((widx, pidx)).or_insert(0);
+                let lidx = *letter_map.entry(lkey).or_insert_with(|| {
+                    let idx = *count;
+                    *count += 1;
+                    idx
+                });
+                glyph_letter[i] = Some(lidx);
+            }
+            let a_unsung = ctx.col(spec.unsung, 0.8 * alpha_mul);
+            let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
+            for (i, raw) in shaped.glyphs.iter().enumerate() {
+                let Some(e) = entries[i] else { continue };
+                let gx = (raw.x + e.left) as f32;
+                let gy = (raw.y - e.top) as f32;
+                let gw = e.w as f32;
+                let gh = e.h as f32;
+                let (Some(widx), Some(pidx), Some(lidx)) =
+                    (glyph_word[i], glyph_part[i], glyph_letter[i])
+                else {
+                    let paint = Paint {
+                        a: a_unsung,
+                        b: a_unsung,
+                        sweep: [0.0, 0.0],
+                        use_sweep: false,
+                        blur: 0.0,
+                    };
+                    push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
+                    sets.regular
+                        .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
+                    continue;
+                };
+                let w = &spec.words[widx];
+                let wstart = w.start_ms;
+                let wend = w.end_ms.max(wstart + 1);
+                let (pstart, pend) = part_spans_all[widx]
+                    .get(pidx)
+                    .map(|(_, _, (b, e2))| (*b, *e2))
+                    .unwrap_or((wstart, wend));
+                let pstart_f = pstart as f32;
+                let pend_f = pend as f32;
+                let p_dur = (pend_f - pstart_f).max(0.0);
+                let zero_dur = p_dur <= 0.0;
+                let (ax0, ax1) = part_ext
+                    .get(&(raw.run, widx, pidx))
+                    .copied()
+                    .unwrap_or((gx, gx + gw));
+                let (wx0, wx1) = word_ext
+                    .get(&(raw.run, widx))
+                    .copied()
+                    .unwrap_or((gx, gx + gw));
+                let state = anim::part_state(t_ms, pstart, pend);
+                let (filled, sweep) = if zero_dur {
+                    (anim::fade_in(t, pstart_f), None)
+                } else {
+                    match state {
+                        PartState::Past => {
+                            // The sweep lasts 1.6× the part duration: it keeps
+                            // finishing the last letters after the part ended.
+                            let edges = anim::sweep_edges(t, pstart_f, pend_f);
+                            if edges.0 < 1.0 {
+                                let b0 = ax0 + edges.0 * (ax1 - ax0);
+                                let b1 = ax0 + edges.1 * (ax1 - ax0);
+                                (1.0, Some((b0, b1)))
+                            } else {
+                                (1.0, None)
+                            }
+                        }
+                        PartState::Upcoming => (0.0, None),
+                        PartState::Active => {
+                            let edges = anim::sweep_edges(t, pstart_f, pend_f);
+                            let b0 = ax0 + edges.0 * (ax1 - ax0);
+                            let b1 = ax0 + edges.1 * (ax1 - ax0);
+                            (0.0, Some((b0, b1)))
+                        }
+                    }
+                };
+                let paint = match sweep {
+                    Some((b0, b1)) => Paint {
+                        a: a_unsung,
+                        b: b_sung,
+                        sweep: [b0, b1],
+                        use_sweep: true,
+                        blur: 0.0,
+                    },
+                    None => {
+                        let color = mix_rgba(a_unsung, b_sung, filled);
+                        Paint {
+                            a: color,
+                            b: color,
+                            sweep: [0.0, 0.0],
+                            use_sweep: false,
+                            blur: 0.0,
+                        }
+                    }
+                };
+                let (dx_em, sx) = anim::wobble(t, pstart_f);
+                let letter_count = part_letter_count.get(&(widx, pidx)).copied().unwrap_or(1);
+                let long_note = p_dur > anim::LONG_NOTE_MS;
+                let (wave_start, wave_dur) =
+                    anim::letter_wave_timing(pstart_f, p_dur, lidx, letter_count, zero_dur);
+                let (lift_em, swell) = anim::letter_wave(t, wave_start, wave_dur, long_note);
+                let tr = Transform {
+                    x_scale: sx,
+                    y_scale: swell,
+                    pivot_x: (wx0 + wx1) * 0.5,
+                    pivot_y: gy + gh,
+                    dx: dx_em * spec.font_px,
+                    lift_y: -lift_em * spec.font_px,
+                };
+                push_outline(&mut sets, raw, &e, tr, outline_paint);
+                if spec.draw_glow && !spec.is_bg {
+                    let gop = anim::glow_opacity(t, pstart_f, pend_f);
+                    if gop > 0.015 {
+                        let coverage = match sweep {
+                            Some((b0, b1)) => {
+                                let cx = gx + gw * 0.5;
+                                let span = (b1 - b0).max(1.0);
+                                ((cx - b0) / span).clamp(0.0, 1.0)
+                            }
+                            None => filled,
+                        };
+                        if coverage > 0.01 {
+                            let sigma = spec.font_px * anim::GLOW_RADIUS_EM * 0.5;
+                            if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma) {
+                                let gp = Paint {
+                                    a: ctx.col(spec.sung, gop * coverage * alpha_mul),
+                                    b: ctx.col(spec.sung, gop * coverage * alpha_mul),
+                                    sweep: [0.0, 0.0],
+                                    use_sweep: false,
+                                    blur: 0.0,
+                                };
+                                sets.glows.push(quad(raw, &ge, gp, tr, (0.0, 0.0)));
+                            }
+                        }
+                    }
+                }
                 sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
             }
         }
@@ -2437,7 +2846,8 @@ impl SceneBuilder {
                     t_ms,
                 );
                 if !is_active {
-                    spec.exit_fade = self.exit_fade(doc_fp, row.line_idx, t_ms as f32);
+                    spec.exit_fade =
+                        self.exit_fade(doc_fp, row.line_idx, t_ms as f32, ctx.req.animation);
                 }
                 let h1 = self.draw_line(scene, ctx, &spec);
                 if !line.background.is_empty() && !line.bg_text.is_empty() {
@@ -2464,7 +2874,8 @@ impl SceneBuilder {
                         t_ms,
                     );
                     if !is_active {
-                        bg_spec.exit_fade = self.exit_fade(doc_fp, row.line_idx, t_ms as f32);
+                        bg_spec.exit_fade =
+                            self.exit_fade(doc_fp, row.line_idx, t_ms as f32, ctx.req.animation);
                     }
                     self.draw_line(scene, ctx, &bg_spec);
                 }
@@ -2472,8 +2883,215 @@ impl SceneBuilder {
         }
     }
 
+    /// Draw the scrolling lyrics with the selected animation engine. The
+    /// scroll state resets when the engine changes.
     #[allow(clippy::too_many_arguments)]
     fn draw_scrolling_lyrics(
+        &mut self,
+        scene: &mut Scene,
+        ctx: &Ctx<'_, '_>,
+        area: Rect,
+        doc: &LyricsDoc,
+        rows: &[RowItem],
+        font_px: f32,
+        target_frac: f32,
+        active_row: Option<usize>,
+        single_center: bool,
+        t_ms: u64,
+    ) {
+        let style = ctx.req.animation;
+        if self.scroll.animation != Some(style) {
+            self.scroll = ScrollState {
+                animation: Some(style),
+                ..ScrollState::default()
+            };
+        }
+        match style {
+            AnimationStyle::BetterLyrics => self.draw_scrolling_blyrics(
+                scene,
+                ctx,
+                area,
+                doc,
+                rows,
+                font_px,
+                target_frac,
+                active_row,
+                single_center,
+                t_ms,
+            ),
+            AnimationStyle::AppleMusic => self.draw_scrolling_apple(
+                scene,
+                ctx,
+                area,
+                doc,
+                rows,
+                font_px,
+                target_frac,
+                active_row,
+                single_center,
+                t_ms,
+            ),
+        }
+    }
+
+    /// Better Lyrics scrolling: each row glides from its previous position
+    /// to its new one with the theme's line-dependent duration and
+    /// `cubic-bezier(0.86, 0, 0.2, 1)`; the focus look follows the visual
+    /// distance from the lead line.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scrolling_blyrics(
+        &mut self,
+        scene: &mut Scene,
+        ctx: &Ctx<'_, '_>,
+        area: Rect,
+        doc: &LyricsDoc,
+        rows: &[RowItem],
+        font_px: f32,
+        target_frac: f32,
+        active_row: Option<usize>,
+        single_center: bool,
+        t_ms: u64,
+    ) {
+        if rows.is_empty() || area.h < 10.0 {
+            return;
+        }
+        let t = t_ms as f32;
+        let fp = doc_fingerprint(doc, rows.len());
+        if !self.scroll.initialized || self.scroll.fingerprint != fp {
+            self.scroll = ScrollState {
+                fingerprint: fp,
+                animation: Some(AnimationStyle::BetterLyrics),
+                active: None,
+                prev: None,
+                anim_start: t,
+                last_ms: t,
+                initialized: true,
+                ..ScrollState::default()
+            };
+        }
+        if active_row != self.scroll.active {
+            let smooth = match (self.scroll.active, active_row) {
+                (Some(p), Some(a)) => {
+                    t >= self.scroll.last_ms - 30.0
+                        && (t - self.scroll.last_ms) < 900.0
+                        && (a as i32 - p as i32).abs() <= 3
+                }
+                _ => false,
+            };
+            self.scroll.prev = if smooth { self.scroll.active } else { None };
+            self.scroll.active = active_row;
+            self.scroll.anim_start = t;
+        }
+        self.scroll.last_ms = t;
+        let active_lyric = active_row
+            .and_then(|i| rows.get(i))
+            .filter(|r| r.kind == RowKind::Lyric)
+            .map(|r| r.line_idx);
+        self.note_active_line(fp, active_lyric, t);
+
+        let center = active_row.unwrap_or(0).min(rows.len() - 1);
+        let gap = font_px * 0.42;
+        let window = 4usize;
+        let to_tops = self.rel_tops(ctx, doc, rows, font_px, area.w, center, window);
+        let prev_tops = self
+            .scroll
+            .prev
+            .map(|p| self.rel_tops(ctx, doc, rows, font_px, area.w, p, window));
+        let center_h = self.row_height(ctx, doc, &rows[center], font_px, area.w);
+        let unit = (center_h + gap).max(1.0);
+        let active_top = area.y + area.h * target_frac - center_h * 0.5;
+
+        let prev = self.scroll.prev;
+        let active_now = self.scroll.active;
+        let dir: i32 = match (prev, active_now) {
+            (Some(p), Some(a)) if p < a => 1,
+            (Some(p), Some(a)) if p > a => -1,
+            _ => 0,
+        };
+        // Compute positions of every visible row.
+        let mut placed: Vec<(usize, f32)> = Vec::with_capacity(to_tops.len());
+        for (i, rel) in &to_tops {
+            let y_to = active_top + rel;
+            let mut y = y_to;
+            if let (Some(_p), Some(a)) = (prev, active_now) {
+                let role = if *i == a {
+                    ScrollRole::Active
+                } else if (dir > 0 && *i < a) || (dir < 0 && *i > a) {
+                    ScrollRole::Above
+                } else {
+                    ScrollRole::Below
+                };
+                let dur = anim::scroll_duration_ms(role, (*i as f32 - a as f32).abs());
+                let progress = ((t - self.scroll.anim_start) / dur).clamp(0.0, 1.0);
+                let easing = Easing::SCROLL_EASE;
+                let y_from = prev_tops
+                    .as_ref()
+                    .and_then(|v| v.iter().find(|(j, _)| j == i).map(|(_, r)| active_top + r))
+                    .unwrap_or(y_to);
+                y = y_from + (y_to - y_from) * easing.eval(progress);
+            }
+            let rh = self.row_height(ctx, doc, &rows[*i], font_px, area.w);
+            if y + rh < area.y - 4.0 || y > area.y + area.h + 4.0 {
+                continue;
+            }
+            placed.push((*i, y));
+        }
+        let y_center = placed
+            .iter()
+            .find(|(i, _)| *i == center)
+            .map(|(_, y)| *y)
+            .unwrap_or(active_top);
+
+        // Inactive rows first, then the active row on top.
+        for pass_active in [false, true] {
+            for (i, y) in &placed {
+                let is_active = Some(*i) == active_now && active_now.is_some();
+                if is_active != pass_active {
+                    continue;
+                }
+                let mut look = if is_active {
+                    FocusLook {
+                        opacity: 1.0,
+                        blur_px: 0.0,
+                        scale: anim::BL_ACTIVE_SCALE,
+                    }
+                } else {
+                    let dist = (y - y_center) / unit;
+                    let mut l = ctx.focus.look(dist, font_px);
+                    l.opacity = focus_side_adjust(dist < 0.0, dist.abs(), l.opacity);
+                    l
+                };
+                // Better Lyrics `--blyrics-scale-transition-duration: 0.166s`:
+                // the newly active line grows from 0.95 to 1.0 while the line
+                // that stops being active shrinks back to 0.95.
+                if let (Some(p), Some(a)) = (prev, active_now) {
+                    if *i == a || *i == p {
+                        let progress = ((t - self.scroll.anim_start)
+                            / anim::BL_SCALE_TRANSITION_MS)
+                            .clamp(0.0, 1.0);
+                        look.scale = anim::bl_line_scale(*i == a, progress);
+                    }
+                }
+                self.draw_row(
+                    scene,
+                    ctx,
+                    doc,
+                    &rows[*i],
+                    area,
+                    *y,
+                    font_px,
+                    single_center,
+                    look,
+                    is_active,
+                    fp,
+                    t_ms,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scrolling_apple(
         &mut self,
         scene: &mut Scene,
         ctx: &Ctx<'_, '_>,
@@ -2495,6 +3113,7 @@ impl SceneBuilder {
         if !self.scroll.initialized || self.scroll.fingerprint != fp {
             self.scroll = ScrollState {
                 fingerprint: fp,
+                animation: Some(AnimationStyle::AppleMusic),
                 active: None,
                 pos: 0.0,
                 vel: 0.0,
@@ -2739,7 +3358,7 @@ impl SceneBuilder {
             doc,
             &rows,
             base,
-            anim::APPLE_SCROLL_TARGET,
+            anim::scroll_target(ctx.req.animation),
             active_row,
             true,
             t,
@@ -3160,6 +3779,7 @@ mod tests {
         for doc in [&doc, &line_doc] {
             for style in [Style::Karaoke, Style::Scroll, Style::Panel] {
                 let mut req = frame(style);
+                req.animation = AnimationStyle::AppleMusic;
                 req.lyrics = Some(doc);
                 let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
                 let mut saw_glyphs = false;
@@ -3179,5 +3799,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn frame_defaults_to_better_lyrics_animation() {
+        let req = frame(Style::Scroll);
+        assert_eq!(req.animation, AnimationStyle::BetterLyrics);
+        assert!(req.background);
+        assert_eq!(req.font_size, 44.0);
+        assert_eq!(req.background_opacity, 0.42);
+    }
+
+    #[test]
+    fn better_lyrics_animation_sweeps_words_and_animates_line_synced_text() {
+        // Default preset: line-synced words fade in word by word (no sweep),
+        // word-level parts use the Better Lyrics sweep and halo. Assert the
+        // glyphs exist for both kinds of timings, and the sweep appears for
+        // word-level timings only, for all three styles.
+        let mut word_doc = synced_doc();
+        word_doc.lines[0].words = vec![word("Hold", 1000, 3300), word("on", 3300, 4200)];
+        word_doc.lines[0].background = Vec::new();
+        word_doc.lines[0].bg_text = String::new();
+        word_doc.lines[1].start_ms = 4600;
+        word_doc.lines[1].end_ms = 7000;
+        word_doc.lines[1].words = vec![word("Second line", 4600, 7000)];
+        word_doc.refresh_derived();
+        word_doc.sync = SyncLevel::Word;
+        let mut line_doc = word_doc.clone();
+        line_doc.sync = SyncLevel::Line;
+        for line in &mut line_doc.lines {
+            for w in &mut line.words {
+                w.parts.clear();
+            }
+        }
+        for (level, doc, expect_sweep) in [("line", &line_doc, false), ("word", &word_doc, true)] {
+            for style in [Style::Karaoke, Style::Scroll, Style::Panel] {
+                let mut req = frame(style);
+                assert_eq!(req.animation, AnimationStyle::BetterLyrics);
+                req.lyrics = Some(doc);
+                let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+                let mut saw_glyphs = false;
+                let mut saw_sweep = false;
+                for step in 0..=200u64 {
+                    req.time_ms = 900 + step * 40;
+                    let scene = builder.build(&req, 760, 440).unwrap();
+                    if !scene.glyphs.is_empty() {
+                        saw_glyphs = true;
+                    }
+                    if scene.glyphs.iter().any(|g| g.use_sweep) {
+                        saw_sweep = true;
+                    }
+                }
+                if saw_glyphs {
+                    assert_eq!(
+                        saw_sweep, expect_sweep,
+                        "{level}-synced, style {style:?}: sweep presence"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_style_and_animation_builds_without_panicking() {
+        let doc = synced_doc();
+        for style in [Style::Karaoke, Style::Scroll, Style::Panel] {
+            for animation in AnimationStyle::ALL {
+                let mut req = frame(style);
+                req.animation = animation;
+                req.lyrics = Some(&doc);
+                let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+                // Play through the whole song, including the transition to
+                // the next line and the held instrumental gap.
+                for t in (0..=12_000u64).step_by(60) {
+                    req.time_ms = t;
+                    let scene = builder.build(&req, 760, 440).unwrap();
+                    let _ = scene.glyphs.len() + scene.shapes.len();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minimal_preset_draws_small_text_without_background() {
+        let doc = synced_doc();
+        let mut cfg = overlayrics_core::config::Config::default();
+        overlayrics_core::presets::Preset::Minimal.apply(&mut cfg);
+        let o = &cfg.overlay;
+        assert!(!o.background && o.background_opacity == 0.0);
+        assert_eq!(o.font_size, 26.0);
+        let mut req = frame(cfg.general.style);
+        req.font_size = o.font_size;
+        req.line_height = o.line_height;
+        req.background = o.background;
+        req.background_opacity = o.background_opacity;
+        req.radius = o.radius;
+        req.outline = o.outline;
+        req.outline_width = o.outline_width;
+        req.opacity = o.opacity;
+        req.show_track_info = o.show_track_info;
+        req.show_cover = o.show_cover;
+        req.lyrics = Some(&doc);
+        req.time_ms = 1500;
+        let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+        let scene = builder.build(&req, 760, 440).unwrap();
+        // No full-size background panel is emitted.
+        let full_bg = scene
+            .shapes
+            .iter()
+            .any(|s| s.x == 0.0 && s.y == 0.0 && s.w == 760.0 && s.h == 440.0 && s.color[3] > 0.0);
+        assert!(!full_bg, "Minimal must not draw a background panel");
+        // With the default look the background panel is present.
+        let mut normal = frame(Style::Karaoke);
+        normal.lyrics = Some(&doc);
+        let scene_bg = builder.build(&normal, 760, 440).unwrap();
+        assert!(scene_bg.shapes.iter().any(|s| {
+            s.x == 0.0 && s.y == 0.0 && s.w == 760.0 && s.h == 440.0 && s.color[3] > 0.0
+        }));
     }
 }

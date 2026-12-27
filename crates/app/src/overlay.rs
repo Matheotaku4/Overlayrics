@@ -67,6 +67,90 @@ fn integer_scale(scale: f32) -> f32 {
     scale.round().clamp(1.0, 4.0)
 }
 
+/// Output properties used to pick a Wayland output by name, description or
+/// model, as reported by KWin (`DP-1`, `HDMI-A-1`, monitor model…).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct OutputCandidate {
+    name: Option<String>,
+    description: Option<String>,
+    model: Option<String>,
+}
+
+/// Index of the output matching `general.output` (name, description or
+/// model), else the first output. Empty `want` means automatic selection.
+fn choose_output(want: &str, candidates: &[OutputCandidate]) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let want = want.trim();
+    if !want.is_empty() {
+        for (i, c) in candidates.iter().enumerate() {
+            let name_match = c.name.as_deref().is_some_and(|n| n == want);
+            let desc_match = c.description.as_deref().is_some_and(|d| d == want);
+            let model_match = c.model.as_deref().is_some_and(|m| m == want);
+            if name_match || desc_match || model_match {
+                return Some(i);
+            }
+        }
+    }
+    Some(0)
+}
+
+/// Margins sent to the layer surface. The surface is anchored to the top-left
+/// corner (`Anchor::TOP | Anchor::LEFT`), so KWin places it at the resolved
+/// `(x, y)` position through these margins (`top, right, bottom, left`).
+fn layer_margins(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    (y, 0, 0, x)
+}
+
+/// New configuration after a move or resize drag in edit mode. Moving pins
+/// `position = custom` and keeps the dragged size; resizing clamps to the
+/// minimum and maximum overlay sizes.
+#[allow(clippy::too_many_arguments)]
+fn drag_config(
+    base: &Config,
+    mode: DragMode,
+    dx: i32,
+    dy: i32,
+    orig_x: i32,
+    orig_y: i32,
+    orig_w: u32,
+    orig_h: u32,
+) -> Config {
+    let mut cfg = base.clone();
+    match mode {
+        DragMode::Move => {
+            cfg.overlay.position = PositionPreset::Custom;
+            cfg.overlay.x = orig_x.saturating_add(dx);
+            cfg.overlay.y = orig_y.saturating_add(dy);
+            cfg.overlay.width = Some(orig_w);
+            cfg.overlay.height = Some(orig_h);
+        }
+        DragMode::Resize => {
+            cfg.overlay.width = Some((orig_w as i32 + dx).clamp(160, 7680) as u32);
+            cfg.overlay.height = Some((orig_h as i32 + dy).clamp(80, 4320) as u32);
+        }
+    }
+    cfg
+}
+
+/// Linux evdev keycode 1 = Escape, pressed. Only used while edit mode owns
+/// the keyboard (wl_keyboard events with exclusive keyboard interactivity).
+fn is_escape_press(key: u32, state: WEnum<wl_keyboard::KeyState>) -> bool {
+    key == 1 && matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed))
+}
+
+/// Font size change from a mouse-wheel step in edit mode: a notch up makes
+/// the text smaller by 2 px, a notch down makes it larger, clamped to
+/// 12–160 px.
+fn scroll_font_size(current: f32, steps: f64) -> f32 {
+    if steps == 0.0 {
+        return current;
+    }
+    let delta = if steps > 0.0 { -2.0 } else { 2.0 } * steps.abs().min(5.0) as f32;
+    (current + delta).clamp(12.0, 160.0)
+}
+
 /// Calloop event-loop data: Wayland protocol state, renderer and the daemon.
 pub struct OverlayState {
     pub daemon: Daemon,
@@ -243,28 +327,21 @@ impl OverlayState {
     fn pick_output(&self) -> Option<wl_output::WlOutput> {
         let state = self.output_state.as_ref()?;
         let want = self.daemon.cfg.general.output.trim();
-        let mut first = None;
-        for out in state.outputs() {
-            if first.is_none() {
-                first = Some(out.clone());
-            }
-            if want.is_empty() {
-                continue;
-            }
-            if let Some(info) = state.info(&out) {
-                let name_match = info.name.as_deref().map(|n| n == want).unwrap_or(false);
-                let desc_match = info
-                    .description
-                    .as_deref()
-                    .map(|d| d == want)
-                    .unwrap_or(false);
-                let model_match = info.model == want;
-                if name_match || desc_match || model_match {
-                    return Some(out);
-                }
-            }
-        }
-        first
+        let outputs: Vec<(wl_output::WlOutput, OutputCandidate)> = state
+            .outputs()
+            .map(|out| {
+                let info = state.info(&out);
+                let candidate = OutputCandidate {
+                    name: info.as_ref().and_then(|i| i.name.clone()),
+                    description: info.as_ref().and_then(|i| i.description.clone()),
+                    model: info.as_ref().map(|i| i.model.clone()),
+                };
+                (out, candidate)
+            })
+            .collect();
+        let candidates: Vec<OutputCandidate> = outputs.iter().map(|(_, c)| c.clone()).collect();
+        let index = choose_output(want, &candidates)?;
+        Some(outputs[index].0.clone())
     }
 
     /// Logical size and scale factor of the output (fallbacks: 1920x1080 @1).
@@ -343,7 +420,8 @@ impl OverlayState {
         layer.set_anchor(Anchor::TOP | Anchor::LEFT);
         layer.set_exclusive_zone(-1);
         layer.set_size(w, h);
-        layer.set_margin(y, 0, 0, x);
+        let (top, right, bottom, left) = layer_margins(x, y);
+        layer.set_margin(top, right, bottom, left);
         layer.set_keyboard_interactivity(if self.daemon.edit_mode {
             KeyboardInteractivity::Exclusive
         } else {
@@ -403,7 +481,8 @@ impl OverlayState {
             changed = true;
         }
         if (self.pos_x, self.pos_y) != (x, y) {
-            layer.set_margin(y, 0, 0, x);
+            let (top, right, bottom, left) = layer_margins(x, y);
+            layer.set_margin(top, right, bottom, left);
             self.pos_x = x;
             self.pos_y = y;
             changed = true;
@@ -591,6 +670,7 @@ impl OverlayState {
 
         let time_ms = self.daemon.lyric_time_ms();
         let mut req = FrameRequest::new(pw, ph, scale, cfg.general.style, self.daemon.palette);
+        req.animation = cfg.overlay.animation;
         req.font_family = cfg.overlay.font_family.clone();
         req.font_size = cfg.overlay.font_size;
         req.line_height = cfg.overlay.line_height;
@@ -863,21 +943,16 @@ impl OverlayState {
     }
 
     fn drag_cfg(&self, drag: &Drag, dx: i32, dy: i32) -> Config {
-        let mut cfg = self.daemon.cfg.clone();
-        match drag.mode {
-            DragMode::Move => {
-                cfg.overlay.position = PositionPreset::Custom;
-                cfg.overlay.x = drag.orig_x.saturating_add(dx);
-                cfg.overlay.y = drag.orig_y.saturating_add(dy);
-                cfg.overlay.width = Some(drag.orig_w);
-                cfg.overlay.height = Some(drag.orig_h);
-            }
-            DragMode::Resize => {
-                cfg.overlay.width = Some((drag.orig_w as i32 + dx).clamp(160, 7680) as u32);
-                cfg.overlay.height = Some((drag.orig_h as i32 + dy).clamp(80, 4320) as u32);
-            }
-        }
-        cfg
+        drag_config(
+            &self.daemon.cfg,
+            drag.mode,
+            dx,
+            dy,
+            drag.orig_x,
+            drag.orig_y,
+            drag.orig_w,
+            drag.orig_h,
+        )
     }
 
     fn on_pointer_events(&mut self, events: &[PointerEvent]) {
@@ -973,8 +1048,7 @@ impl OverlayState {
                         continue;
                     }
                     let mut cfg = self.daemon.cfg.clone();
-                    let delta = if steps > 0.0 { -2.0 } else { 2.0 } * steps.abs().min(5.0) as f32;
-                    cfg.overlay.font_size = (cfg.overlay.font_size + delta).clamp(12.0, 160.0);
+                    cfg.overlay.font_size = scroll_font_size(cfg.overlay.font_size, steps);
                     self.push_cfg_edit(cfg);
                 }
             }
@@ -1229,11 +1303,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for OverlayState {
             ..
         } = event
         {
-            // Linux evdev keycode 1 = Escape.
-            if key == 1
-                && matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed))
-                && state.daemon.edit_mode
-            {
+            if is_escape_press(key, key_state) && state.daemon.edit_mode {
                 state.daemon.edit_mode = false;
                 let _ = state.tx.send(AppEvent::EditExit);
             }
@@ -1307,5 +1377,141 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for OverlayStat
             cfg.overlay.height = Some(drag.orig_h);
             state.push_cfg_edit(cfg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use overlayrics_core::config::OverlayConfig;
+
+    fn candidate(
+        name: Option<&str>,
+        description: Option<&str>,
+        model: Option<&str>,
+    ) -> OutputCandidate {
+        OutputCandidate {
+            name: name.map(str::to_string),
+            description: description.map(str::to_string),
+            model: model.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn output_selection_matches_kwin_names_descriptions_and_models() {
+        let outputs = [
+            candidate(Some("HDMI-A-1"), Some("Samsung"), Some("S24D")),
+            candidate(Some("DP-1"), Some("Dell"), Some("U2720Q")),
+        ];
+        assert_eq!(choose_output("DP-1", &outputs), Some(1));
+        assert_eq!(choose_output(" DP-1 ", &outputs), Some(1));
+        assert_eq!(choose_output("HDMI-A-1", &outputs), Some(0));
+        // Descriptions and models work too (as shown in the settings hint).
+        assert_eq!(choose_output("Dell", &outputs), Some(1));
+        assert_eq!(choose_output("U2720Q", &outputs), Some(1));
+        assert_eq!(choose_output("Samsung", &outputs), Some(0));
+        // Empty or unknown name falls back to the first output.
+        assert_eq!(choose_output("", &outputs), Some(0));
+        assert_eq!(choose_output("unknown", &outputs), Some(0));
+        assert_eq!(choose_output("DP-1", &[]), None);
+        // Missing properties never panic and never match.
+        let sparse = [candidate(None, None, None)];
+        assert_eq!(choose_output("DP-1", &sparse), Some(0));
+    }
+
+    #[test]
+    fn integer_buffer_scale_fits_wl_shm() {
+        assert_eq!(integer_scale(0.5), 1.0);
+        assert_eq!(integer_scale(1.0), 1.0);
+        assert_eq!(integer_scale(1.25), 1.0);
+        assert_eq!(integer_scale(1.5), 2.0);
+        assert_eq!(integer_scale(1.75), 2.0);
+        assert_eq!(integer_scale(2.0), 2.0);
+        assert_eq!(integer_scale(3.6), 4.0);
+        assert_eq!(integer_scale(10.0), 4.0);
+    }
+
+    #[test]
+    fn layer_margins_place_surface_inside_every_output_position() {
+        let mut o = OverlayConfig::default();
+        let (screen_w, screen_h) = (2560, 1440);
+        let (w, h) = (920, 200);
+        for position in PositionPreset::ALL {
+            o.position = position;
+            if position == PositionPreset::Custom {
+                o.x = 100;
+                o.y = 200;
+            }
+            let (x, y) = o.resolve_xy(screen_w, screen_h, w, h);
+            let (top, right, bottom, left) = layer_margins(x, y);
+            // Top-left anchor + margins map exactly to the resolved position.
+            assert_eq!((top, right, bottom, left), (y, 0, 0, x), "{position:?}");
+            assert!(x >= 0 && y >= 0, "{position:?} coin supérieur gauche");
+            assert!(x + w <= screen_w, "{position:?} bord droit");
+            assert!(y + h <= screen_h, "{position:?} bord bas");
+            assert_eq!(top, y);
+            assert_eq!(left, x);
+        }
+    }
+
+    #[test]
+    fn edit_mode_drag_moves_and_clamps_resize() {
+        let base = Config::default();
+        let moved = drag_config(&base, DragMode::Move, 120, -40, 200, 600, 760, 440);
+        assert_eq!(moved.overlay.position, PositionPreset::Custom);
+        assert_eq!((moved.overlay.x, moved.overlay.y), (320, 560));
+        assert_eq!(
+            (moved.overlay.width, moved.overlay.height),
+            (Some(760), Some(440))
+        );
+        // Saturating arithmetic: huge deltas never overflow.
+        let far = drag_config(&base, DragMode::Move, i32::MAX, i32::MIN, 0, 0, 800, 400);
+        assert_eq!((far.overlay.x, far.overlay.y), (i32::MAX, i32::MIN));
+        let big = drag_config(&base, DragMode::Resize, 99_999, 99_999, 0, 0, 760, 440);
+        assert_eq!(
+            (big.overlay.width, big.overlay.height),
+            (Some(7680), Some(4320))
+        );
+        let small = drag_config(&base, DragMode::Resize, -99_999, -99_999, 0, 0, 760, 440);
+        assert_eq!(
+            (small.overlay.width, small.overlay.height),
+            (Some(160), Some(80))
+        );
+        // Resizing keeps the position preset; moving keeps other settings.
+        assert_eq!(big.overlay.position, base.overlay.position);
+        assert_eq!(moved.overlay.font_size, base.overlay.font_size);
+    }
+
+    #[test]
+    fn escape_key_press_is_detected_from_raw_wl_keyboard() {
+        assert!(is_escape_press(
+            1,
+            WEnum::Value(wl_keyboard::KeyState::Pressed)
+        ));
+        assert!(!is_escape_press(
+            1,
+            WEnum::Value(wl_keyboard::KeyState::Released)
+        ));
+        assert!(!is_escape_press(
+            2,
+            WEnum::Value(wl_keyboard::KeyState::Pressed)
+        ));
+        assert!(!is_escape_press(1, WEnum::Unknown(0)));
+    }
+
+    #[test]
+    fn mouse_wheel_changes_font_size_within_limits() {
+        assert_eq!(scroll_font_size(44.0, 0.0), 44.0);
+        assert_eq!(scroll_font_size(44.0, 1.0), 42.0);
+        assert_eq!(scroll_font_size(44.0, 2.0), 40.0);
+        assert_eq!(scroll_font_size(44.0, -1.0), 46.0);
+        // A fast wheel is capped at 5 steps = 10 px.
+        assert_eq!(scroll_font_size(44.0, 50.0), 34.0);
+        assert_eq!(scroll_font_size(44.0, -50.0), 54.0);
+        assert_eq!(scroll_font_size(13.0, 5.0), 12.0);
+        assert_eq!(scroll_font_size(159.0, 5.0), 149.0);
+        assert_eq!(scroll_font_size(12.0, -5.0), 22.0);
+        assert_eq!(scroll_font_size(160.0, 5.0), 150.0);
+        assert_eq!(scroll_font_size(159.0, -100.0), 160.0);
     }
 }

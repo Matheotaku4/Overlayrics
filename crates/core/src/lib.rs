@@ -14,6 +14,7 @@ pub mod model;
 pub mod palette;
 pub mod parse;
 pub mod paths;
+pub mod presets;
 pub mod protocol;
 pub mod providers;
 

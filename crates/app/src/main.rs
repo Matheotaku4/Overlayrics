@@ -86,6 +86,10 @@ enum Commands {
     ResetTrackOffset,
     /// Change de style : karaoke, scroll, panel ou next
     Style { value: Option<String> },
+    /// Applique un préréglage d'apparence : better_lyrics (défaut), apple_music,
+    /// minimal, size_small, size_normal, size_large, opacity_normal, opacity_light,
+    /// opacity_none. Sans argument : liste les préréglages.
+    Preset { value: Option<String> },
     /// Gestion des paroles : next, search, import, none, clear
     Lyrics {
         #[command(subcommand)]
@@ -238,6 +242,19 @@ fn print_state_text(state: &StateSnapshot) {
         if state.edit_mode { "oui" } else { "non" }
     );
     println!(
+        "  animation : {} · texte {} px · fond {}",
+        state.config.overlay.animation.label(),
+        state.config.overlay.font_size,
+        if state.config.overlay.background {
+            format!(
+                "{} %",
+                (state.config.overlay.background_opacity * 100.0).round()
+            )
+        } else {
+            "désactivé".into()
+        }
+    );
+    println!(
         "  décalage  : global {} ms · morceau {} ms",
         state.config.overlay.offset_ms, state.per_track_offset_ms
     );
@@ -257,6 +274,21 @@ fn print_state_text(state: &StateSnapshot) {
     if let Some(err) = &state.overlay_error {
         println!("  alerte    : {err}");
     }
+}
+
+fn print_presets() {
+    println!("Préréglages Overlayrics (overlayrics preset <nom>) :");
+    for group in overlayrics_core::presets::PresetGroup::ALL {
+        println!("  {} :", group.label());
+        for p in overlayrics_core::presets::Preset::group_presets(group) {
+            println!("    {:<16} {:<26} {}", p.id(), p.label(), p.description());
+        }
+    }
+    println!(
+        "Le préréglage par défaut est « {} » ({}).",
+        overlayrics_core::presets::Preset::BetterLyrics.label(),
+        overlayrics_core::presets::Preset::BetterLyrics.id()
+    );
 }
 
 fn print_update_status(u: &overlayrics_core::protocol::UpdateStatus) {
@@ -319,6 +351,36 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
     if let Commands::Update { check } = command {
         return run_update_cli(*check, json);
     }
+    if let Commands::Preset { value: None } = command {
+        if json {
+            use overlayrics_core::presets::{Preset, PresetGroup};
+            let groups: Vec<serde_json::Value> = PresetGroup::ALL
+                .iter()
+                .map(|group| {
+                    let presets: Vec<serde_json::Value> = Preset::group_presets(*group)
+                        .iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "id": p.id(),
+                                "label": p.label(),
+                                "description": p.description(),
+                                "default": *p == Preset::BetterLyrics,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({ "group": group.label(), "presets": presets })
+                })
+                .collect();
+            let value = serde_json::json!({
+                "default": Preset::BetterLyrics.id(),
+                "groups": groups,
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            print_presets();
+        }
+        return Ok(());
+    }
     let cmd = match command {
         Commands::Run
         | Commands::Settings { .. }
@@ -345,6 +407,9 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
             other => Command::SetStyle {
                 style: other.to_string(),
             },
+        },
+        Commands::Preset { value } => Command::SetPreset {
+            preset: value.clone().unwrap_or_default(),
         },
         Commands::Lyrics { action } => match action {
             LyricsAction::Next => Command::LyricsNext,
@@ -480,6 +545,16 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
                 }
             }
             println!("OK");
+        }
+        Commands::Preset { .. } => {
+            let data = reply.data.clone().unwrap_or(serde_json::json!({}));
+            let label = data.get("label").and_then(|v| v.as_str()).unwrap_or("");
+            let id = data.get("preset").and_then(|v| v.as_str()).unwrap_or("");
+            let animation = data
+                .get("animation_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            println!("Préréglage appliqué : {label} ({id}) · animation : {animation}");
         }
         Commands::Style { .. } => {
             if let Some(style) = reply

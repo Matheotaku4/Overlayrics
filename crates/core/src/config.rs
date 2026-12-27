@@ -67,6 +67,53 @@ impl std::str::FromStr for Style {
     }
 }
 
+/// Lyrics animation engine used by the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationStyle {
+    /// Better Lyrics default theme: word-by-word highlight, letter wave,
+    /// wobble, halo and eased scrolling.
+    #[default]
+    BetterLyrics,
+    /// Apple Music style: feathered sweep, word float and held-word emphasis.
+    AppleMusic,
+}
+
+impl AnimationStyle {
+    pub const ALL: [AnimationStyle; 2] = [AnimationStyle::BetterLyrics, AnimationStyle::AppleMusic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimationStyle::BetterLyrics => "Better Lyrics (par défaut)",
+            AnimationStyle::AppleMusic => "Apple Music",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            AnimationStyle::BetterLyrics => "better_lyrics",
+            AnimationStyle::AppleMusic => "apple_music",
+        }
+    }
+}
+
+impl std::str::FromStr for AnimationStyle {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "better_lyrics" | "better-lyrics" | "betterlyrics" | "better lyrics" | "default"
+            | "défaut" | "defaut" | "par défaut" | "par defaut" => {
+                Ok(AnimationStyle::BetterLyrics)
+            }
+            "apple_music" | "apple-music" | "applemusic" | "apple music" | "apple" => {
+                Ok(AnimationStyle::AppleMusic)
+            }
+            other => Err(format!("animation inconnue : {other}")),
+        }
+    }
+}
+
 /// Anchor presets for the overlay on its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -174,6 +221,8 @@ pub struct OverlayConfig {
     pub height: Option<u32>,
     /// Font family name. Empty = system sans-serif.
     pub font_family: String,
+    /// Animation engine: Better Lyrics (default) or Apple Music.
+    pub animation: AnimationStyle,
     pub font_size: f32,
     pub line_height: f32,
     /// Opacity of the whole overlay (0..1).
@@ -208,6 +257,7 @@ impl Default for OverlayConfig {
             width: None,
             height: None,
             font_family: String::new(),
+            animation: AnimationStyle::BetterLyrics,
             font_size: 44.0,
             line_height: 1.25,
             opacity: 0.97,
@@ -650,6 +700,32 @@ mod tests {
         o.x = 5000;
         o.y = -30;
         assert_eq!(o.resolve_xy(1920, 1080, 900, 200), (1020, 0));
+    }
+
+    #[test]
+    fn animation_style_defaults_and_parses() {
+        let cfg = Config::default();
+        assert_eq!(cfg.overlay.animation, AnimationStyle::BetterLyrics);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("animation = \"better_lyrics\""), "{text}");
+        let mut cfg = Config::default();
+        cfg.overlay.animation = AnimationStyle::AppleMusic;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.overlay.animation, AnimationStyle::AppleMusic);
+        // Older config files without the field fall back to Better Lyrics.
+        let old: Config = toml::from_str("[overlay]\nfont_size = 40.0\n").unwrap();
+        assert_eq!(old.overlay.animation, AnimationStyle::BetterLyrics);
+        assert_eq!(
+            "apple music".parse::<AnimationStyle>().unwrap(),
+            AnimationStyle::AppleMusic
+        );
+        assert_eq!(
+            "défaut".parse::<AnimationStyle>().unwrap(),
+            AnimationStyle::BetterLyrics
+        );
+        assert!("inconnu".parse::<AnimationStyle>().is_err());
+        assert_eq!(AnimationStyle::ALL.len(), 2);
     }
 
     #[test]

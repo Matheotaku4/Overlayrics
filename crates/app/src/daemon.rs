@@ -14,6 +14,7 @@ use overlayrics_core::model::{LyricsDoc, TrackInfo};
 use overlayrics_core::palette::Palette;
 use overlayrics_core::parse;
 use overlayrics_core::paths::Paths;
+use overlayrics_core::presets::Preset;
 use overlayrics_core::protocol::{
     Command, LyricsView, PlayerInfo, PreviewView, Reply, ShortcutStatus, StateSnapshot, TrackView,
     UpdateStatus,
@@ -1075,6 +1076,27 @@ impl Daemon {
                 Ok(s) => {
                     self.set_style(s);
                     Reply::ok_data(None, json!({ "style": s.id() }))
+                }
+                Err(e) => Reply::err(None, e),
+            },
+            Command::SetPreset { preset } => match preset.trim().parse::<Preset>() {
+                Ok(p) => {
+                    p.apply(&mut self.cfg);
+                    self.cfg.sanitize();
+                    self.save_cfg();
+                    Reply::ok_data(
+                        None,
+                        json!({
+                            "preset": p.id(),
+                            "label": p.label(),
+                            "animation": self.cfg.overlay.animation.id(),
+                            "animation_label": self.cfg.overlay.animation.label(),
+                            "font_size": self.cfg.overlay.font_size,
+                            "background": self.cfg.overlay.background,
+                            "background_opacity": self.cfg.overlay.background_opacity,
+                            "opacity": self.cfg.overlay.opacity,
+                        }),
+                    )
                 }
                 Err(e) => Reply::err(None, e),
             },
