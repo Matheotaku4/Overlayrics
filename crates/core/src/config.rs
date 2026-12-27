@@ -263,6 +263,10 @@ pub struct SourcesConfig {
     pub order: Vec<String>,
     /// Optional Better Lyrics API key (`X-API-Key`). Cached results work without it.
     pub betterlyrics_api_key: String,
+    /// Internal schema revision used to migrate source lists written before
+    /// 0.5.0 (the field is missing there and reads as 0).
+    #[serde(default)]
+    pub schema: u8,
 }
 
 pub const SOURCE_IDS: [&str; 5] = ["betterlyrics", "unison", "lrclib", "youlyplus", "lrcred"];
@@ -272,6 +276,7 @@ impl Default for SourcesConfig {
         Self {
             order: SOURCE_IDS.iter().map(|s| s.to_string()).collect(),
             betterlyrics_api_key: String::new(),
+            schema: 0,
         }
     }
 }
@@ -515,6 +520,23 @@ impl Config {
         o.font_family = o.font_family.trim().to_string();
 
         self.sources.betterlyrics_api_key = self.sources.betterlyrics_api_key.trim().to_string();
+        // One-time migration for configurations written before 0.5.0: the new
+        // sources are appended so an existing user gets YouLyPlus and lrc.red
+        // without ticking them in the settings. A deliberately empty list
+        // (all sources disabled) stays empty, and the recorded revision keeps
+        // later disables from being undone.
+        if self.sources.schema < 1 {
+            let mut current = self.sources.enabled();
+            if !current.is_empty() {
+                for id in ["youlyplus", "lrcred"] {
+                    if !current.iter().any(|s| s == id) {
+                        current.push(id.to_string());
+                    }
+                }
+            }
+            self.sources.order = current;
+            self.sources.schema = 1;
+        }
         self.sources.order = self.sources.enabled();
     }
 }
@@ -558,6 +580,7 @@ mod tests {
         cfg.general.fps_limit = 1000;
         cfg.overlay.font_size = 900.0;
         cfg.overlay.opacity = 5.0;
+        cfg.sources.schema = 1;
         cfg.sources.order = vec![
             "lrclib".into(),
             "unknown".into(),
@@ -605,6 +628,38 @@ mod tests {
     }
 
     #[test]
+    fn old_source_list_gains_the_new_sources_once() {
+        // A 0.4.0 configuration only knew the three historical sources.
+        let mut cfg: Config =
+            toml::from_str("[sources]\norder = [\"betterlyrics\", \"unison\", \"lrclib\"]\n")
+                .unwrap();
+        assert_eq!(cfg.sources.schema, 0);
+        cfg.sanitize();
+        assert_eq!(cfg.sources.schema, 1);
+        assert_eq!(cfg.sources.order, SOURCE_IDS.to_vec());
+        // The migration is recorded once: disabling YouLyPlus afterwards
+        // stays disabled after a save and reload.
+        cfg.sources.set_enabled("youlyplus", false);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let mut back: Config = toml::from_str(&text).unwrap();
+        back.sanitize();
+        assert!(!back.sources.is_enabled("youlyplus"));
+        assert!(back.sources.is_enabled("lrcred"));
+        assert_eq!(
+            back.sources.order,
+            vec!["betterlyrics", "unison", "lrclib", "lrcred"]
+        );
+    }
+
+    #[test]
+    fn old_config_with_all_sources_disabled_stays_empty() {
+        let mut cfg: Config = toml::from_str("[sources]\norder = []\n").unwrap();
+        cfg.sanitize();
+        assert!(cfg.sources.order.is_empty());
+        assert_eq!(cfg.sources.schema, 1);
+    }
+
+    #[test]
     fn style_cycles_and_parses() {
         assert_eq!(Style::Karaoke.next(), Style::Scroll);
         assert_eq!(Style::Scroll.next(), Style::Panel);
@@ -647,6 +702,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.general.style = Style::Panel;
         cfg.overlay.font_size = 52.0;
+        cfg.sanitize();
         cfg.save(&path).unwrap();
         let back = Config::load(&path).unwrap();
         assert_eq!(back, cfg);

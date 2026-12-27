@@ -27,6 +27,29 @@ pub const SOURCE_ID: &str = "lrcred";
 pub const WEB_URL: &str = "https://lrc.red";
 const BASE: &str = "https://lrc.red";
 
+/// Only lrc.red URLs are fetched, with the client header: metadata from the
+/// service cannot make the app contact another host.
+fn is_lrcred_url(url: &str) -> bool {
+    url.starts_with("https://lrc.red/")
+}
+
+/// ISRCs are short ASCII codes (letters, digits and hyphens): refuse path
+/// separators or query characters before interpolating one in a URL.
+fn valid_isrc(isrc: &str) -> bool {
+    !isrc.is_empty()
+        && isrc.len() <= 32
+        && isrc.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// `null` in a JSON text field reads as an empty string instead of failing
+/// the whole response.
+fn de_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Client identification requested by lrc.red (application, link and contact).
 fn client_id() -> String {
     format!("{USER_AGENT}; matheobeucler1@gmail.com")
@@ -44,13 +67,13 @@ struct SearchResponse {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct Hit {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     isrc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     artist: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     album: String,
     #[serde(default)]
     year: Option<i64>,
@@ -60,15 +83,15 @@ struct Hit {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct SongMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     artist: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     album: String,
     #[serde(default)]
     duration: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     page: String,
     #[serde(default)]
     files: Files,
@@ -101,6 +124,11 @@ async fn get_text(
     url: &str,
     query: &[(&str, String)],
 ) -> Result<String, ProviderError> {
+    if !is_lrcred_url(url) {
+        return Err(ProviderError::Format(format!(
+            "URL lrc.red refusée : {url}"
+        )));
+    }
     let resp = get_with_retry(ctx, "lrcred", url, query, &headers()).await?;
     let status = resp.status();
     if !status.is_success() {
@@ -132,7 +160,7 @@ async fn search_hits(ctx: &ProviderCtx, query: &str) -> Result<Vec<Hit>, Provide
 
 fn hit_to_candidate(hit: &Hit, hint: Option<&TrackInfo>) -> Option<LyricsCandidate> {
     let isrc = hit.isrc.trim();
-    if isrc.is_empty() {
+    if !valid_isrc(isrc) {
         return None;
     }
     let title = hit.title.trim().to_string();
@@ -157,7 +185,7 @@ fn hit_to_candidate(hit: &Hit, hint: Option<&TrackInfo>) -> Option<LyricsCandida
         album: hit.album.trim().to_string(),
         duration_ms: dur,
         sync: SyncLevel::Word,
-        format_label: "lrc.red".into(),
+        format_label: "TTML".into(),
         preview,
         score,
         fetch: FetchRef::Lrcred {
@@ -170,7 +198,7 @@ fn hit_to_candidate(hit: &Hit, hint: Option<&TrackInfo>) -> Option<LyricsCandida
 /// file as fallback.
 pub async fn fetch_lyrics(ctx: &ProviderCtx, isrc: &str) -> Result<FetchedLyrics, ProviderError> {
     let isrc = isrc.trim();
-    if isrc.is_empty() {
+    if !valid_isrc(isrc) {
         return Err(ProviderError::NotFound);
     }
     let meta: SongMeta = get_json(ctx, &format!("{BASE}/s/{isrc}.json"), &[]).await?;
@@ -341,17 +369,31 @@ mod tests {
     }
 
     #[test]
+    fn only_lrcred_urls_and_valid_isrcs_are_accepted() {
+        assert!(is_lrcred_url("https://lrc.red/s/GBAYE9200070.ttml"));
+        assert!(!is_lrcred_url("https://evil.example/s/GBAYE9200070.ttml"));
+        assert!(!is_lrcred_url("http://lrc.red/s/GBAYE9200070.ttml"));
+        assert!(!is_lrcred_url("https://lrc.red.evil.example/x"));
+        assert!(valid_isrc("GBAYE9200070"));
+        assert!(!valid_isrc("../search"));
+        assert!(!valid_isrc("GBAYE9200070?x=1"));
+        assert!(!valid_isrc(""));
+    }
+
+    #[test]
     fn parses_search_hits_into_candidates() {
         let body: SearchResponse = serde_json::from_str(
             r##"{"hits":[
                 {"isrc":"GBAYE9300465","title":"Creep (Acoustic)","artist":"Radiohead",
                  "album":"Creep - EP","year":1992,"duration":258.64,"cover":"x","color":"#f4eb33"},
                 {"isrc":"GBAYE9200070","title":"Creep","artist":"Radiohead",
-                 "album":"Pablo Honey","year":1992,"duration":238.64}
+                 "album":"Pablo Honey","year":1992,"duration":238.64},
+                {"isrc":null,"title":"Sans ISRC","artist":"Artiste","album":null,"year":null,"duration":null}
             ],"next":"p24"}"##,
         )
         .unwrap();
-        assert_eq!(body.hits.len(), 2);
+        assert_eq!(body.hits.len(), 3);
+        assert!(hit_to_candidate(&body.hits[2], None).is_none());
         let c = hit_to_candidate(&body.hits[1], None).unwrap();
         assert_eq!(c.source, "lrcred");
         assert_eq!(c.source_label, "lrc.red");
@@ -359,10 +401,15 @@ mod tests {
         assert_eq!(c.album, "Pablo Honey");
         assert_eq!(c.duration_ms, Some(238_640));
         assert_eq!(c.preview, "ISRC GBAYE9200070 · 1992");
+        assert_eq!(c.format_label, "TTML");
+        assert_eq!(c.sync_label(), "TTML · mot");
         assert!(matches!(c.fetch, FetchRef::Lrcred { .. }));
         // A hit without ISRC cannot be fetched.
         let mut bad = body.hits[0].clone();
         bad.isrc.clear();
+        assert!(hit_to_candidate(&bad, None).is_none());
+        let mut bad = body.hits[0].clone();
+        bad.isrc = "../evil".into();
         assert!(hit_to_candidate(&bad, None).is_none());
     }
 
