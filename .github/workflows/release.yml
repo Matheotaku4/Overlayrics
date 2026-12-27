@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "v*"
+    # A branch named vX.Y.Z also publishes the release: the workflow builds,
+    # creates the tag vX.Y.Z on the pushed commit and removes the branch.
+    branches:
+      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -27,13 +31,13 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Check tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Check tag or branch matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
         run: |
           set -euo pipefail
           VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
           if [ "v${VERSION}" != "${GITHUB_REF_NAME}" ]; then
-            echo "Le tag ${GITHUB_REF_NAME} ne correspond pas à la version v${VERSION} de Cargo.toml." >&2
+            echo "${GITHUB_REF_NAME} ne correspond pas à la version v${VERSION} de Cargo.toml." >&2
             exit 1
           fi
 
@@ -44,7 +48,7 @@ jobs:
         run: cargo build --release --locked -p overlayrics
 
       - name: Package
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
         run: |
           set -euo pipefail
           NAME="overlayrics-${GITHUB_REF_NAME}-x86_64-linux"
@@ -60,10 +64,21 @@ jobs:
           cat dist/SHA256SUMS
 
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
         uses: softprops/action-gh-release@v2
         with:
+          # On a vX.Y.Z branch push, the action creates the missing tag on the
+          # pushed commit; on a tag push, the tag already exists.
+          tag_name: ${{ github.ref_name }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS
+
+      - name: Remove the version branch once published
+        if: startsWith(github.ref, 'refs/heads/v')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${GITHUB_REF_NAME}"

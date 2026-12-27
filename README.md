@@ -72,6 +72,8 @@ Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se 
 git tag v0.2.0 && git push origin v0.2.0   # déclenche la release
 ```
 
+Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.2.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
+
 ```bash
 tar -xzf overlayrics-v0.2.0-x86_64-linux.tar.gz
 cd overlayrics-v0.2.0-x86_64-linux
