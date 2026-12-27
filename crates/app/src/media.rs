@@ -318,6 +318,14 @@ async fn bluez_players(conn: &Connection) -> Vec<MediaPlayer> {
                 }
             }
         }
+        if name == "Bluetooth" {
+            // Last resort: the player name exposed by BlueZ (when present).
+            if let Some(n) = props.get("Name").and_then(ov_string) {
+                if !n.trim().is_empty() {
+                    name = n;
+                }
+            }
+        }
         out.push(MediaPlayer {
             id: format!("bluez:{path}"),
             name,
@@ -388,19 +396,13 @@ pub async fn run(tx: calloop::channel::Sender<AppEvent>) {
         interval.tick().await;
         let mut players: Vec<MediaPlayer> = Vec::new();
 
-        let mut session_ok = false;
+        // The session connection is kept once established (no reconnect loop
+        // when no MPRIS player is currently running); `ensure` only leaves
+        // `bus.session` empty when the connection itself failed.
         if let Some(conn) = ensure(&mut bus.session, false, &mut warned_session).await {
-            let list = mpris_players(&conn).await;
-            if !list.is_empty() {
-                session_ok = true;
-            }
-            players.extend(list);
+            players.extend(mpris_players(&conn).await);
             // Some BlueZ builds export MediaPlayer1 on the session bus.
             players.extend(bluez_players(&conn).await);
-        }
-        if !session_ok {
-            // Nothing on the session bus: reset to retry the connection next tick.
-            bus.session = None;
         }
         if let Some(conn) = ensure(&mut bus.system, true, &mut warned_system).await {
             let list = bluez_players(&conn).await;

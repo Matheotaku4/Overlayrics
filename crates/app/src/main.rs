@@ -159,8 +159,11 @@ enum CacheAction {
 
 fn init_tracing(debug: bool) {
     let default = if debug { "debug" } else { "info" };
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("overlayrics={default},{default}")));
+    let filter = std::env::var("OVERLAYRICS_LOG")
+        .ok()
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .or_else(|| EnvFilter::try_from_default_env().ok())
+        .unwrap_or_else(|| EnvFilter::new(format!("overlayrics={default},{default}")));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -595,6 +598,9 @@ fn run_daemon() -> Result<()> {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+    // Let the IPC task flush the final replies (e.g. `overlayrics quit`)
+    // before the runtime is dropped.
+    std::thread::sleep(Duration::from_millis(120));
     let _ = std::fs::remove_file(&socket);
     tracing::info!("arrêt du démon");
     Ok(())

@@ -658,6 +658,16 @@ impl OverlayState {
             AppEvent::Ipc { request, responder } => {
                 let id = request.id;
                 let is_quit = matches!(request.command, overlayrics_core::protocol::Command::Quit);
+                // Read-only commands do not push a broadcast: a new subscriber
+                // receives its first snapshot through the reply (no duplicate).
+                let quiet = matches!(
+                    request.command,
+                    overlayrics_core::protocol::Command::Status
+                        | overlayrics_core::protocol::Command::Subscribe
+                        | overlayrics_core::protocol::Command::Ping
+                        | overlayrics_core::protocol::Command::Diagnostics
+                        | overlayrics_core::protocol::Command::Players
+                );
                 let mut reply = self.daemon.handle_command(request.command);
                 reply.id = id;
                 self.sync_ui();
@@ -665,7 +675,9 @@ impl OverlayState {
                 if reply.state.is_none() && is_quit {
                     reply.state = Some(Box::new(self.daemon.snapshot()));
                 }
-                self.daemon.broadcast();
+                if !quiet {
+                    self.daemon.broadcast();
+                }
                 let _ = responder.send(reply);
                 broadcast = false;
                 if is_quit || self.daemon.quit_requested {
@@ -725,10 +737,11 @@ impl OverlayState {
                 self.daemon.shortcuts = list;
             }
             AppEvent::EditExit => {
-                if self.daemon.edit_mode {
-                    self.daemon.edit_mode = false;
-                    self.sync_ui();
-                }
+                // The keyboard handler already cleared `edit_mode`; always re-sync
+                // so the surface leaves keyboard interactivity and restores the
+                // empty input region (clicks pass through again).
+                self.daemon.edit_mode = false;
+                self.sync_ui();
             }
             AppEvent::EditConfig(cfg) => {
                 self.daemon.apply_edit_config(*cfg);
