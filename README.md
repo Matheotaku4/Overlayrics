@@ -318,6 +318,7 @@ Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur un
 
 ## Crédits et licence
 
+- **Auteur** : Matheotaku4 (`matheobeucler1@gmail.com`).
 - **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0) : référence pour la logique des animations (remplissage progressif, mot actif, halo, notes longues, transitions, lignes inactives, chœurs, duos). Les effets sont réimplémentés nativement en Rust dans ce projet ; aucun code de l'extension n'est embarqué. Overlayrics est publié sous GPL-3.0 pour respecter cette filiation.
 - **Braccato** (MIT) : moteur de rendu et animations de mots (`wordAnimations.ts`, `theme.rs`) consultés comme référence pour les courbes et les thèmes de pulsation.
 - **Better Lyrics API** et **Unison** (base communautaire Better Lyrics) : fournisseurs de paroles ; les crédits Unison sont affichés dans l'overlay.
