@@ -99,6 +99,15 @@ overlayrics show-config | grep offset_ms
 
 **À observer** : chaque commande affiche `Décalage global : +50 ms`, `-50 ms`, etc. ; la valeur est enregistrée dans la configuration (`offset_ms = 0` après `set-offset 0`).
 
+Décalage automatique de la sortie :
+
+```bash
+overlayrics show-config | grep auto_offset
+overlayrics diagnostics | grep -A 14 '"auto_offset"'
+```
+
+**À observer** : `auto_offset = true` par défaut ; `diagnostics` montre `auto_offset` avec `enabled`, `applied_ms`, `target_ms`, `source`, et `bluez`/`pipewire` (`null` si la source n'est pas disponible ; `pipewire.latency_ms` doit être renseigné si `pw-dump` et PipeWire fonctionnent). Sans morceau, `applied_ms` vaut 0 et `target_ms` reflète la sortie détectée.
+
 ---
 
 ## Étape 3 — Musique, paroles et synchronisation
@@ -128,6 +137,8 @@ overlayrics status
   - des points animés apparaissent pendant les passages instrumentaux (trous de plusieurs secondes) ;
   - avec `OVERLAYRICKS_REDUCED_MOTION=1` (ou si KDE a `AnimationDurationFactor=0` dans `~/.config/kdeglobals`), l'échelle des lignes, l'oscillation, la vague de lettres et les points instrumentaux disparaissent ; le balayage, le halo, les fondus et le défilement restent.
 - Pause → l'affichage se fige. Reprise → il continue. Avance/retour rapide dans le lecteur → les paroles se recalent (saut direct pour un grand déplacement, ajustement doux pour un petit écart).
+- **Rythme et positions figées (0.7.0)** : mets la lecture à 1,25× ou 1,5× dans un lecteur MPRIS → les paroles restent synchronisées ; `overlayrics diagnostics` montre `clock.rate` à cette valeur et `clock.stale_reports` augmenter si le lecteur répète une position figée, sans recul ni saut des paroles.
+- **Décalage automatique (0.7.0)** : pendant la lecture, `overlayrics status` affiche `sortie auto +X ms` (X = latence de la sortie) et les paroles sont avancées d'autant ; `overlayrics diagnostics` montre la source (`pipewire` ou `bluez`) et la valeur appliquée ; branche un casque Bluetooth → au changement de sortie ou à la pause suivante, la valeur suit le délai BlueZ/la latence PipeWire.
 - Morceau suivant → nouvelles paroles automatiquement, nouvelle pochette.
 
 Réglages de décalage du morceau :
@@ -273,7 +284,7 @@ overlayrics settings
 **À observer** : une fenêtre `Overlayrics — Réglages` s'ouvre (thème sombre). En-tête : `● démon connecté`, le morceau en cours, les boutons `Masquer / Afficher l'overlay` et `Mode édition`. Les modifications doivent s'appliquer **immédiatement** à l'overlay, sans bouton « Appliquer ».
 
 - **Apparence** (onglet par défaut) : la section **Préréglages** propose des boutons pour chaque groupe (Par défaut : `Better Lyrics (par défaut)` ; Taille : `Petit (30 px)`, `Normal (44 px)`, `Grand (60 px)` ; Opacité : `Normale (fond 42 %)`, `Légère (fond 22 %)`, `Sans fond (0 %)` ; Jeu : `Minimal (jeu)`). Clique `Minimal (jeu)` → le fond disparaît, le texte devient petit, le titre et la pochette s'effacent ; clique `Better Lyrics (par défaut)` → tout revient au réglage d'usine (texte blanc, 44 px, fond translucide 42 %). Plus bas : **Texte** (police, taille, interligne, opacité de l'overlay), **Fond** (fond arrondi, opacité, rayon des coins), **Contour du texte** (activation, épaisseur) et **Éléments affichés** (titre et artiste, source des paroles, points instrumentaux, pochette). Chaque réglage doit se voir tout de suite sur l'overlay. Il n'y a plus d'onglet ni de couleurs automatiques : le texte reste blanc.
-- **Overlay** : change le style → l'overlay change de forme tout de suite. Teste position (préréglages), marges, taille personnalisée, limite d'images par seconde, seuil des points instrumentaux, masquer en pause / sans paroles, lancement au démarrage, décalage global ±50, décalage du morceau ±50, lecteur préféré (la liste des lecteurs détectés doit apparaître ; choisis « Automatique » pour revenir).
+- **Overlay** : change le style → l'overlay change de forme tout de suite. Teste position (préréglages), marges, taille personnalisée, limite d'images par seconde, seuil des points instrumentaux, masquer en pause / sans paroles, lancement au démarrage, décalage global ±50, décalage du morceau ±50, case « Décalage automatique selon la sortie audio » (valeur appliquée affichée), lecteur préféré (la liste des lecteurs détectés doit apparaître ; choisis « Automatique » pour revenir).
 - **Paroles** :
   - active/désactive une source, réordonne avec ▲ ▼ (les cinq sources sont listées : Better Lyrics, Unison, LRCLIB, YouLyPlus, lrc.red) ;
   - champ « Clé API Better Lyrics » (facultatif) ;
@@ -287,8 +298,8 @@ overlayrics settings
   - `Oublier le choix manuel` : l'overlay reprend la recherche automatique.
   - Avec une source Unison, lrc.red ou YouLyPlus, le crédit (« Lyrics from Unison … », « Lyrics from lrc.red », « Lyrics from YouLyPlus ») reste affiché en bas de l'overlay même si « Source des paroles » est décoché dans l'onglet **Apparence**.
 - **Raccourcis** : décoche « Activer les raccourcis globaux » → les raccourcis ne réagissent plus et l'onglet affiche `désactivé` ; recoche → ils se relient à nouveau. Change un déclencheur (ex. `LOGO+SHIFT+F6` pour `toggle`), puis appuie sur `Entrée` ou clique ailleurs dans la fenêtre → l'état `lié : …` se met à jour et la nouvelle combinaison fonctionne.
-- **Mises à jour** : l'onglet affiche la version installée (`0.6.0`), la dernière version publiée et la date de la dernière vérification (la vérification automatique a lieu au démarrage). `Vérifier maintenant` interroge GitHub sans rien installer : le message doit indiquer soit `Overlayrics est à jour (version 0.6.0)`, soit `Mise à jour X.Y.Z disponible`. Si une version plus récente est publiée (après le tag `vX.Y.Z` et la fin du workflow de release), `Installer la mise à jour` télécharge l'archive, vérifie `SHA256SUMS`, remplace l'exécutable puis active `Redémarrer Overlayrics` ; le redémarrage relance le démon avec la nouvelle version (vérifie `overlayrics --version`). En CLI : `overlayrics update --check`, puis `overlayrics update` et `overlayrics restart` si une version est disponible. Décoche « Rechercher les nouvelles versions automatiquement » → `overlayrics show-config | grep -A1 '\[update\]'` montre `auto = false` et aucune vérification automatique ne part au démarrage suivant.
-- **Système** : statistiques du cache (paroles, pochettes, taille), bouton `Vider le cache des paroles` (les choix manuels et décalages sont conservés), diagnostic (version `0.6.0`, GPU, état de l'overlay, mode édition, lancement au démarrage, statut, position, alerte éventuelle) et liste des lecteurs détectés avec leur bus.
+- **Mises à jour** : l'onglet affiche la version installée (`0.7.0`), la dernière version publiée et la date de la dernière vérification (la vérification automatique a lieu au démarrage). `Vérifier maintenant` interroge GitHub sans rien installer : le message doit indiquer soit `Overlayrics est à jour (version 0.7.0)`, soit `Mise à jour X.Y.Z disponible`. Si une version plus récente est publiée (après le tag `vX.Y.Z` et la fin du workflow de release), `Installer la mise à jour` télécharge l'archive, vérifie `SHA256SUMS`, remplace l'exécutable puis active `Redémarrer Overlayrics` ; le redémarrage relance le démon avec la nouvelle version (vérifie `overlayrics --version`). En CLI : `overlayrics update --check`, puis `overlayrics update` et `overlayrics restart` si une version est disponible. Décoche « Rechercher les nouvelles versions automatiquement » → `overlayrics show-config | grep -A1 '\[update\]'` montre `auto = false` et aucune vérification automatique ne part au démarrage suivant.
+- **Système** : statistiques du cache (paroles, pochettes, taille), bouton `Vider le cache des paroles` (les choix manuels et décalages sont conservés), diagnostic (version `0.7.0`, GPU, état de l'overlay, mode édition, lancement au démarrage, statut, position, alerte éventuelle) et liste des lecteurs détectés avec leur bus.
 - Ferme la fenêtre : l'overlay continue de fonctionner. Rouvre-la : les valeurs sont toujours là. Puis :
   ```bash
   overlayrics quit
@@ -309,6 +320,21 @@ overlayrics settings
   systemctl --user daemon-reload && systemctl --user enable --now overlayrics.service
   systemctl --user status overlayrics.service --no-pager
   ```
+
+---
+
+## Synchronisation automatique et horloge (0.7.0)
+
+```bash
+command -v pw-dump && pw-dump | head -c 400
+overlayrics diagnostics | grep -A 22 '"auto_offset"'
+overlayrics diagnostics | grep -A 7 '"clock"'
+```
+
+- **MPRIS** : lance un morceau avec paroles synchronisées, puis règle la vitesse à 1,25× ou 1,5× dans le lecteur : les paroles doivent rester calées (`clock.rate` = 1,25 ou 1,5) ; reviens à 1,0× sans décalage. Un lecteur qui fige `Position` (ou renvoie 0) fait monter `clock.stale_reports` sans que l'affichage recule.
+- **BlueZ** : casque ou enceinte A2DP actif pendant la lecture ; `busctl --system get-property org.bluez /org/bluez/hci0/dev_XX org.bluez.MediaTransport1 Delay` (chemin donné par `busctl --system tree org.bluez`) indique un délai en 1/10 ms ; `auto_offset.bluez.delay_ms` doit correspondre (valeur / 10). La valeur appliquée n'est reprise qu'au morceau suivant, à une pause/reprise ou à un changement de sortie.
+- **PipeWire** : `auto_offset.pipewire` donne `sink`, `label`, `latency_ms` et `bluetooth` pour le puits par défaut ; compare l'ordre de grandeur avec `pw-top`. Coupe le son vers un autre puits (casque Bluetooth puis haut-parleurs) : `source` et `applied_ms` suivent au changement de sortie.
+- **Réglage** : onglet **Overlay**, décoche « Décalage automatique selon la sortie audio » → `applied_ms` revient à 0 et `status` affiche `sortie auto +0 ms` ; recoche → la valeur revient. Le décalage global et le décalage du morceau s'ajoutent toujours.
 
 ---
 

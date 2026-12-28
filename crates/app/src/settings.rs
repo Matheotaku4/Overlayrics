@@ -528,6 +528,24 @@ impl SettingsApp {
                 self.send(Command::ResetTrackOffset);
             }
         });
+        ui.horizontal(|ui| {
+            let mut auto = self.config.overlay.auto_offset;
+            if ui
+                .checkbox(&mut auto, "Décalage automatique selon la sortie audio")
+                .changed()
+            {
+                self.config.overlay.auto_offset = auto;
+            }
+            ui.label(
+                RichText::new(format!("appliqué : {:+} ms", self.snapshot.auto_offset_ms)).weak(),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "Lit le délai BlueZ (Bluetooth) et la latence de la sortie PipeWire. Appliqué au début du morceau, à la pause et au changement de sortie ; le décalage global reste un réglage manuel en plus.",
+            )
+            .weak(),
+        );
 
         ui.add_space(10.0);
         ui.strong("Lecteur média");

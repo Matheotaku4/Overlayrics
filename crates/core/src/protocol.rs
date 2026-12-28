@@ -241,6 +241,8 @@ pub struct StateSnapshot {
     pub fetching: bool,
     pub config: Config,
     pub per_track_offset_ms: i32,
+    /// Automatic output latency offset currently applied (ms, always >= 0).
+    pub auto_offset_ms: i32,
     pub visible: bool,
     pub edit_mode: bool,
     pub overlay_error: Option<String>,

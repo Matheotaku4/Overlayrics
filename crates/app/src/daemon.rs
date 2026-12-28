@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::ipc::Subscribers;
 use crate::media::{MediaPlayer, MediaSnapshot};
+use crate::output::{OutputLatency, PipeWireOutput};
 use crate::update::{self, ReleaseInfo, UpdateEvent};
 
 /// Events processed by the daemon/overlay event loop.
@@ -33,6 +34,8 @@ pub enum AppEvent {
         responder: oneshot::Sender<Reply>,
     },
     Media(MediaSnapshot),
+    /// Updated PipeWire default sink latency (sent when it changes).
+    PipeWire(Option<PipeWireOutput>),
     FetchDone {
         generation: u64,
         key: String,
@@ -66,6 +69,13 @@ pub struct Daemon {
     pub paths: Paths,
     pub cfg: Config,
     pub clock: SyncClock,
+    /// Latency of the current audio output (BlueZ delay + PipeWire sink).
+    pub output: OutputLatency,
+    /// Automatic output offset currently applied to the lyric time (ms).
+    pub auto_applied_ms: i32,
+    /// Latest computed automatic offset target and its source identifier.
+    auto_target_ms: i32,
+    auto_source: String,
     pub players: Vec<MediaPlayer>,
     pub selected_player: Option<String>,
     pub track: Option<TrackInfo>,
@@ -148,6 +158,10 @@ impl Daemon {
             paths,
             cfg,
             clock: SyncClock::new(),
+            output: OutputLatency::default(),
+            auto_applied_ms: 0,
+            auto_target_ms: 0,
+            auto_source: String::new(),
             players: Vec::new(),
             selected_player: None,
             track: None,
@@ -302,11 +316,12 @@ impl Daemon {
 
     pub fn lyric_time_ms(&self) -> u64 {
         let now = now_ns();
-        self.clock.lyric_time_ms(
-            now,
-            self.cfg.overlay.offset_ms,
-            self.offsets.get(&self.track_key),
-        )
+        let track = self
+            .offsets
+            .get(&self.track_key)
+            .saturating_add(self.auto_applied_ms);
+        self.clock
+            .lyric_time_ms(now, self.cfg.overlay.offset_ms, track)
     }
 
     /// Visibility after applying the hide-on-pause / hide-without-lyrics rules.
@@ -376,6 +391,7 @@ impl Daemon {
             fetching: self.fetching,
             config: self.cfg.clone(),
             per_track_offset_ms: self.offsets.get(&self.track_key),
+            auto_offset_ms: self.auto_applied_ms,
             visible: self.visible,
             edit_mode: self.edit_mode,
             overlay_error: self.overlay_error.clone(),
@@ -423,7 +439,11 @@ impl Daemon {
     /// (track, status, selected player, player list) changed.
     pub fn handle_media(&mut self, snap: MediaSnapshot) -> bool {
         let old_sig = self.media_signature();
-        let players = snap.players;
+        let MediaSnapshot {
+            players,
+            bluez_transport,
+        } = snap;
+        self.output.bluez = bluez_transport;
         let pref = self.cfg.general.preferred_player.trim().to_string();
 
         // 1. Preferred player when present.
@@ -498,6 +518,7 @@ impl Daemon {
         let new_track = new_key != old_key || old_selected.as_deref() != Some(player.id.as_str());
         self.players = players;
         self.selected_player = Some(player.id.clone());
+        let old_playing = self.playing;
         self.playing = player.is_playing();
 
         if new_track {
@@ -514,6 +535,8 @@ impl Daemon {
                 player.track.duration_ms,
                 player.is_playing(),
             );
+            self.clock.set_rate(now, player.rate);
+            self.relatch_auto_offset();
             self.start_track_flow();
             return true;
         }
@@ -521,7 +544,18 @@ impl Daemon {
         // Same track: resync the clock and status.
         self.clock.set_duration(player.track.duration_ms);
         self.clock.set_playing(now, player.is_playing());
+        self.clock.set_rate(now, player.rate);
         self.clock.report_position(now, player.position_ms);
+        if old_playing != self.playing {
+            // Pause or resume: the output may have changed meanwhile.
+            self.relatch_auto_offset();
+        } else {
+            let source = self.refresh_auto_target();
+            if source != self.auto_source {
+                // Output device changed mid-track (e.g. speakers -> headset).
+                self.relatch_auto_offset();
+            }
+        }
         if let Some(t) = self.track.as_mut() {
             // Metadata can be enriched by the player after the first report.
             t.duration_ms = player.track.duration_ms.or(t.duration_ms);
@@ -576,9 +610,72 @@ impl Daemon {
         sig
     }
 
+    fn bluez_player_selected(&self) -> bool {
+        self.selected_player
+            .as_deref()
+            .map(|id| id.starts_with("bluez:"))
+            .unwrap_or(false)
+    }
+
+    /// Recompute the automatic offset target; returns the winning source id.
+    fn refresh_auto_target(&mut self) -> String {
+        if !self.cfg.overlay.auto_offset {
+            self.auto_target_ms = 0;
+            return String::new();
+        }
+        let (ms, source) = self.output.effective(self.bluez_player_selected());
+        self.auto_target_ms = ms as i32;
+        source
+    }
+
+    /// Latch the automatic offset into the lyric time. Called at track start,
+    /// on pause/resume, when the output device changes and when the option is
+    /// toggled, so the lyrics never shift in the middle of a line.
+    fn relatch_auto_offset(&mut self) {
+        let source = self.refresh_auto_target();
+        let target = self.auto_target_ms;
+        if target != self.auto_applied_ms || source != self.auto_source {
+            tracing::info!(
+                previous_ms = self.auto_applied_ms,
+                applied_ms = target,
+                source = %source,
+                "décalage automatique de la sortie"
+            );
+            self.auto_applied_ms = target;
+            self.auto_source = source;
+        }
+    }
+
+    /// New PipeWire default sink latency. Returns true when the applied
+    /// automatic offset changed.
+    pub fn handle_pipewire_output(&mut self, pw: Option<PipeWireOutput>) -> bool {
+        if self.output.pipewire == pw {
+            return false;
+        }
+        match &pw {
+            Some(p) => tracing::info!(
+                sink = %p.sink,
+                latency_ms = p.latency_ms,
+                bluetooth = p.bluetooth,
+                "latence de la sortie PipeWire"
+            ),
+            None => tracing::info!("latence PipeWire indisponible"),
+        }
+        self.output.pipewire = pw;
+        let before = self.auto_applied_ms;
+        let source = self.refresh_auto_target();
+        if self.track.is_some() && source != self.auto_source {
+            self.relatch_auto_offset();
+        }
+        self.auto_applied_ms != before
+    }
+
     fn clear_track(&mut self) {
         self.track = None;
         self.track_key.clear();
+        self.auto_applied_ms = 0;
+        self.auto_target_ms = 0;
+        self.auto_source.clear();
         self.lyrics = None;
         self.lyrics_error = None;
         self.fetching = false;
@@ -872,9 +969,16 @@ impl Daemon {
     // Configuration helpers
     // ------------------------------------------------------------------
 
-    fn apply_config_side_effects(&mut self, old_shortcuts: &ShortcutsConfig) {
+    fn apply_config_side_effects(
+        &mut self,
+        old_shortcuts: &ShortcutsConfig,
+        old_auto_offset: bool,
+    ) {
         self.cfg.sanitize();
         self.save_cfg();
+        if old_auto_offset != self.cfg.overlay.auto_offset {
+            self.relatch_auto_offset();
+        }
         if self.provider.api_key != self.cfg.sources.betterlyrics_api_key.trim() {
             self.provider = Arc::new(ProviderCtx::new(
                 self.cfg.sources.betterlyrics_api_key.clone(),
@@ -894,9 +998,10 @@ impl Daemon {
 
     pub fn apply_edit_config(&mut self, mut cfg: Config) {
         let old_shortcuts = self.cfg.shortcuts.clone();
+        let old_auto_offset = self.cfg.overlay.auto_offset;
         cfg.sanitize();
         self.cfg = cfg;
-        self.apply_config_side_effects(&old_shortcuts);
+        self.apply_config_side_effects(&old_shortcuts, old_auto_offset);
     }
 
     fn set_style(&mut self, style: overlayrics_core::config::Style) {
@@ -945,7 +1050,26 @@ impl Daemon {
             "clock": {
                 "corrections": self.clock.correction_count(),
                 "jumps": self.clock.jump_count(),
+                "stale_reports": self.clock.stale_reports(),
+                "rate": self.clock.rate(),
                 "duration_ms": self.clock.duration_ms(),
+            },
+            "auto_offset": {
+                "enabled": self.cfg.overlay.auto_offset,
+                "applied_ms": self.auto_applied_ms,
+                "target_ms": self.auto_target_ms,
+                "source": self.auto_source,
+                "bluez": self.output.bluez.as_ref().map(|b| json!({
+                    "device": b.device,
+                    "name": b.name,
+                    "delay_ms": b.delay_ms,
+                })),
+                "pipewire": self.output.pipewire.as_ref().map(|p| json!({
+                    "sink": p.sink,
+                    "label": p.label,
+                    "latency_ms": p.latency_ms,
+                    "bluetooth": p.bluetooth,
+                })),
             },
             "cache": self.cache.stats(),
             "players": self.player_infos(),
@@ -1197,8 +1321,9 @@ impl Daemon {
             }
             Command::SetConfig { config } => {
                 let old_shortcuts = self.cfg.shortcuts.clone();
+                let old_auto_offset = self.cfg.overlay.auto_offset;
                 self.cfg = *config;
-                self.apply_config_side_effects(&old_shortcuts);
+                self.apply_config_side_effects(&old_shortcuts, old_auto_offset);
                 Reply::ok(None)
             }
             Command::ClearCache => {
@@ -1218,6 +1343,7 @@ impl Daemon {
                 self.save_cfg();
                 let snap = MediaSnapshot {
                     players: self.players.clone(),
+                    bluez_transport: self.output.bluez.clone(),
                 };
                 self.handle_media(snap);
                 Reply::ok(None)

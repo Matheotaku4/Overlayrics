@@ -6,7 +6,7 @@ Paroles synchronisées en surimpression pour **KDE Plasma 6 (Wayland)**. Overlay
 
 Application **100 % Rust native** : pas d'Electron, pas de Tauri, pas de webview. Le rendu passe par `wgpu` et `cosmic-text`, la surface par `wlr-layer-shell`, les médias par D-Bus (`zbus`), le tray par StatusNotifierItem (`ksni`) et les réglages par `egui`/`eframe` dans un processus séparé.
 
-Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE). Notes de version 0.6.0 : [docs/RELEASE_NOTES_v0.6.0.md](docs/RELEASE_NOTES_v0.6.0.md).
+Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE). Notes de version 0.7.0 : [docs/RELEASE_NOTES_v0.7.0.md](docs/RELEASE_NOTES_v0.7.0.md).
 
 ---
 
@@ -33,8 +33,8 @@ Ces images sont des illustrations créées pour le README (maquettes), pas des c
 ## Fonctions
 
 - **Détection automatique de la musique** : MPRIS sur le bus de session et `org.bluez.MediaPlayer1` sur les bus système et session (téléphone ou casque connecté en Bluetooth). Plusieurs lecteurs : priorité à celui qui joue, choix manuel possible dans les réglages.
-- **Horloge de synchronisation robuste** : horloge interne monotone, interpolation entre deux positions, recalage progressif sans saccade quand la position Bluetooth arrive, gestion de la pause, du changement de morceau et des sauts.
-- **Décalage réglable** : décalage global par pas de 50 ms et décalage mémorisé par morceau (utile pour la latence Bluetooth). Aucune fonction « cliquer pour avancer ».
+- **Horloge de synchronisation robuste** : horloge interne monotone, extrapolation entre deux mesures au rythme de lecture MPRIS (`Rate`), positions figées ignorées (un lecteur qui répète la même position ou renvoie toujours 0 ne bloque plus l'affichage), recalage progressif sans saccade quand la position Bluetooth arrive, gestion de la pause, du changement de morceau et des sauts.
+- **Décalage automatique et manuel** : latence de la sortie audio ajoutée automatiquement (délai `Delay` du transport BlueZ via D-Bus et latence du puits PipeWire par défaut via `pw-dump`), appliquée au début du morceau, à la pause et au changement de sortie ; décalage global par pas de 50 ms et décalage mémorisé par morceau en complément manuel. Aucune fonction « cliquer pour avancer ».
 - **Trois styles** :
   - **Karaoké** : 1 à 2 lignes, discret.
   - **Défilement** : 3 à 5 lignes qui défilent avec transitions fluides.
@@ -66,6 +66,7 @@ Ces images sont des illustrations créées pour le README (maquettes), pas des c
 - **KDE Plasma 6 sur Wayland** (KWin), avec le protocole `wlr-layer-shell`.
 - **Vulkan** ou **OpenGL ES / EGL** fonctionnel pour `wgpu`.
 - **D-Bus** de session (MPRIS, tray, portail) et bus système (BlueZ).
+- **PipeWire** (facultatif) : l'outil `pw-dump` (fourni par PipeWire) permet de lire la latence de la sortie par défaut. Sans lui, seul le délai BlueZ est utilisé.
 - **Portail XDG GlobalShortcuts** (`xdg-desktop-portal-kde`) pour les raccourcis globaux. Facultatif : tout reste utilisable sans lui.
 - **Polices système** installées (dont une police couvrant le japonais, le coréen, le chinois et les emojis si nécessaire).
 - Pour compiler : Rust **1.89 ou plus récent** (édition 2021), `pkg-config` et `libwayland-dev`.
@@ -96,17 +97,17 @@ sudo install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop /usr/sha
 
 ### Paquet de release
 
-Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.6.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.7.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
 
 ```bash
-git tag v0.6.0 && git push origin v0.6.0   # déclenche la release
+git tag v0.7.0 && git push origin v0.7.0   # déclenche la release
 ```
 
-Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.6.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
+Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.7.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
 
 ```bash
-tar -xzf overlayrics-v0.6.0-x86_64-linux.tar.gz
-cd overlayrics-v0.6.0-x86_64-linux
+tar -xzf overlayrics-v0.7.0-x86_64-linux.tar.gz
+cd overlayrics-v0.7.0-x86_64-linux
 install -Dm755 overlayrics ~/.local/bin/overlayrics
 install -Dm644 io.github.matheotaku4.Overlayrics.desktop ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
 ```
@@ -172,7 +173,7 @@ Options globales : `--debug` (journal détaillé sur stderr), `--json` (sortie J
 | `overlayrics watch` | Suit les changements d'état (une ligne par événement) |
 | `overlayrics players` | Liste les lecteurs média détectés |
 | `overlayrics select-player <id>` / `--auto` | Choisit le lecteur prioritaire / revient à l'automatique |
-| `overlayrics diagnostics` | Diagnostic complet en JSON (GPU, Wayland, horloge, cache, raccourcis, mise à jour…) |
+| `overlayrics diagnostics` | Diagnostic complet en JSON (GPU, Wayland, horloge, décalage automatique de la sortie, cache, raccourcis, mise à jour…) |
 | `overlayrics settings [--tab appearance\|overlay\|lyrics\|shortcuts\|updates\|system]` | Ouvre les réglages sur un onglet |
 | `overlayrics cache stats` / `cache clear` | Statistiques ou vidage du cache de paroles (les choix et décalages sont conservés) |
 | `overlayrics autostart on\|off\|status` | Lancement au démarrage de la session |
@@ -225,7 +226,7 @@ Si l'exécutable est dans un dossier non inscriptible (par exemple `/usr/bin` av
 La fenêtre de réglages (`overlayrics settings`) est un processus séparé qui s'abonne au flux IPC du démon : chaque modification est appliquée immédiatement à l'overlay (aperçu instantané).
 
 - **Apparence** (onglet par défaut) : en tête, boutons **Préréglages** (Par défaut : Better Lyrics ; Taille : Petit, Normal, Grand ; Opacité : Normale, Légère, Sans fond ; Jeu : Minimal) ; puis **Texte** (police, taille, interligne, opacité de l'overlay), **Fond** (fond arrondi, opacité du fond, rayon des coins), **Contour du texte** (activation, épaisseur) et **Éléments affichés** (titre et artiste, source des paroles, points instrumentaux, pochette).
-- **Overlay** : style, écran (nom de sortie KWin, vide = écran principal), position (préréglages ou personnalisée), marges, taille (celle du style ou personnalisée), comportement (masquer en pause ou sans paroles, limite d'images par seconde, seuil des points instrumentaux, lancement au démarrage), synchronisation (décalage global et par morceau) et lecteur média prioritaire.
+- **Overlay** : style, écran (nom de sortie KWin, vide = écran principal), position (préréglages ou personnalisée), marges, taille (celle du style ou personnalisée), comportement (masquer en pause ou sans paroles, limite d'images par seconde, seuil des points instrumentaux, lancement au démarrage), synchronisation (décalage global, décalage par morceau et décalage automatique selon la sortie audio, avec la valeur appliquée) et lecteur média prioritaire.
 - **Paroles** : ordre et activation des cinq sources, clé API Better Lyrics, recherche manuelle, candidats avec aperçu, choix, alternative suivante, import `.lrc`/`.ttml`, « pas de paroles », oubli du choix manuel.
 - **Raccourcis** : activation, déclencheurs, état de liaison renvoyé par le portail.
 - **Mises à jour** : recherche automatique, version installée et dernière version publiée, date de la dernière vérification, message d'état ou d'erreur, boutons `Vérifier maintenant`, `Installer la mise à jour`, `Redémarrer Overlayrics`, lien vers la release et notes de version.
@@ -299,6 +300,7 @@ radius = 22.0
 outline = true
 outline_width = 1.5
 offset_ms = 0
+auto_offset = true           # délai BlueZ + latence PipeWire, appliqués par sortie
 show_cover = true
 show_credit = true
 show_instrumental = true
@@ -331,7 +333,8 @@ Le guide pas à pas (commandes et observations attendues pour l'overlay, les cli
 ## Dépannage
 
 - `overlayrics --debug run` : journaux détaillés (`tracing`) sur la sortie d'erreur.
-- `overlayrics diagnostics` : version, GPU utilisé, erreur Wayland ou GPU éventuelle, état du cache, de l'horloge, des raccourcis et des lecteurs.
+- `overlayrics diagnostics` : version, GPU utilisé, erreur Wayland ou GPU éventuelle, état du cache, de l'horloge, du décalage automatique, des raccourcis et des lecteurs.
+- **Décalage automatique** : `overlayrics diagnostics` montre `auto_offset` (`applied_ms`, `target_ms`, `source`, `bluez`, `pipewire`) et `clock` (`rate`, `stale_reports`). Si `pw-dump` est absent, `pipewire` vaut `null` et seul le délai BlueZ est utilisé. Pour le couper : décocher « Décalage automatique selon la sortie audio » dans l'onglet **Overlay** (ou `auto_offset = false`), puis ajuster avec le décalage global.
 - **L'overlay ne s'affiche pas** : vérifiez `overlayrics status` (champ « alerte »), que la session est bien Wayland avec KWin Plasma 6 (`wlr-layer-shell`), et que `WAYLAND_DISPLAY` est défini pour le démon. Un échec de `wgpu` (pilote Vulkan/GL) est signalé sans arrêter le démon.
 - **Aucun lecteur détecté** : `overlayrics players` liste ce que voient MPRIS et BlueZ. Pour un téléphone Bluetooth, vérifiez que le profil AVRCP est actif et que BlueZ expose `org.bluez.MediaPlayer1` (`busctl --system tree org.bluez`).
 - **Raccourcis non liés** : le portail GlobalShortcuts doit être disponible sur le bus de session et le fichier `io.github.matheotaku4.Overlayrics.desktop` doit être installé dans `~/.local/share/applications/` ou `/usr/share/applications/` (sans identifiant d'application, le portail répond `An app id is required`). KDE peut demander une confirmation au premier lancement. Les sous-commandes CLI restent disponibles.
@@ -353,7 +356,7 @@ crates/
 ```
 
 ```bash
-cargo test --workspace                          # 109 tests cœur + 18 tests rendu + 26 tests application
+cargo test --workspace                          # 117 tests cœur + 18 tests rendu + 33 tests application
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo run -p overlayrics -- --help
@@ -367,8 +370,9 @@ Le développement a été réalisé dans une machine virtuelle **sans compositeu
 
 - compilation de tout le workspace en debug et en release ;
 - `cargo clippy --workspace --all-targets -- -D warnings` sans avertissement et `cargo fmt --all --check` propre ;
-- **153 tests** passent avec `cargo test --workspace --locked` : 109 tests dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration et compatibilité des anciennes clés `animation`/`[colors]`, migration unique des anciennes listes de sources vers YouLyPlus et lrc.red, huit préréglages et alias, cache, palette blanche fixe, fournisseurs avec réponses simulées dont YouLyPlus et lrc.red — champs `null`, ISRC invalides et URL hors lrc.red refusés —, protocole IPC dont `SetPreset`, et le module `anim` porté de Braccato : constantes citées, balayage, halo, vague de lettres et emphase, oscillation, défilement additif par ligne, cible et commit 0,5 s avant la ligne, focus et transitions interruptibles, horloge de lecture, mouvement réduit), 18 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo, balayage, texte synchronisé par ligne, préréglage Minimal sans panneau de fond, crédit toujours visible, défilement additif sans saut, commit et cible de défilement, focus interruptible et origine d'échelle RTL/agents, échelle des lignes) et 26 tests dans `overlayrics` : 13 tests des raccourcis globaux avec un portail simulé (requêtes et déclencheurs, activations de la session courante, rejet d'une session périmée, échec puis nouvelle tentative après 5 s, flux fermé puis reprise, changement de configuration, arrêt propre), 6 tests Wayland/KDE (choix de l'écran KWin par nom, description ou modèle, marges `wlr-layer-shell` pour les neuf positions, échelle de tampon entière, glisser/redimensionner en mode édition, touche Échap, molette de taille du texte) et 7 tests de mise à jour (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement). S'y ajoutent 5 tests de l'outil de comparaison `ab_diff` (`cargo test -p overlayrics-render --example ab_diff`) : MAE, SSIM, dimensions, image d'écart ;
+- **168 tests** passent avec `cargo test --workspace --locked` : 117 tests dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation (rythme de lecture, extrapolation, positions figées, simulation de fluidité sur 60 s), configuration et compatibilité des anciennes clés `animation`/`[colors]`, migration unique des anciennes listes de sources vers YouLyPlus et lrc.red, huit préréglages et alias, cache, palette blanche fixe, fournisseurs avec réponses simulées dont YouLyPlus et lrc.red — champs `null`, ISRC invalides et URL hors lrc.red refusés —, protocole IPC dont `SetPreset`, et le module `anim` porté de Braccato : constantes citées, balayage, halo, vague de lettres et emphase, oscillation, défilement additif par ligne, cible et commit 0,5 s avant la ligne, focus et transitions interruptibles, horloge de lecture, mouvement réduit), 18 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo, balayage, texte synchronisé par ligne, préréglage Minimal sans panneau de fond, crédit toujours visible, défilement additif sans saut, commit et cible de défilement, focus interruptible et origine d'échelle RTL/agents, échelle des lignes) et 33 tests dans `overlayrics` : 13 tests des raccourcis globaux avec un portail simulé (requêtes et déclencheurs, activations de la session courante, rejet d'une session périmée, échec puis nouvelle tentative après 5 s, flux fermé puis reprise, changement de configuration, arrêt propre), 6 tests Wayland/KDE (choix de l'écran KWin par nom, description ou modèle, marges `wlr-layer-shell` pour les neuf positions, échelle de tampon entière, glisser/redimensionner en mode édition, touche Échap, molette de taille du texte) et 7 tests de mise à jour (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement), 5 tests de latence de sortie (analyse de `pw-dump` avec puits par défaut et Bluetooth, replis et rejets, choix BlueZ/PipeWire et plafond) et 2 tests média (normalisation du `Rate`, choix du transport BlueZ actif au plus grand délai). S'y ajoutent 5 tests de l'outil de comparaison `ab_diff` (`cargo test -p overlayrics-render --example ab_diff`) : MAE, SSIM, dimensions, image d'écart ;
 - démarrage réel du démon sans Wayland ni D-Bus : socket IPC, `status`, `watch`, `toggle`, `offset`, `style`, `cache`, `diagnostics`, `autostart`, `update --check`, `quit` et les préréglages (`preset` seul liste les 8 préréglages en quatre groupes ; `preset minimal` et `preset better_lyrics` modifient la configuration enregistrée ; `preset apple_music` est refusé ; `show-config` confirme `background = false`, `font_size = 26.0`, `show_track_info = false` après Minimal, sans `animation` ni `[colors]` ; un nom inconnu est refusé avec le code 1) ont fonctionné, avec des erreurs Wayland, D-Bus et portail journalisées proprement et sans plantage.
+- la lecture de la sortie PipeWire a été vérifiée avec le démon réel sans Wayland et un faux `pw-dump` : `diagnostics` a montré `auto_offset.pipewire.latency_ms = 48`, `target_ms = 48`, `source` vide sans morceau, et le journal a enregistré la latence lue ; le délai BlueZ réel et un vrai graphe PipeWire n'ont pas pu être testés ici (pas de Bluetooth ni de PipeWire dans la VM).
 - les nouveaux fournisseurs ont été vérifiés en réel : lrc.red (recherche, fiche et TTML/LRC) et YouLyPlus via le miroir public `lyricsplus.binimum.org` (paroles KPoe mot à mot et recherche) ont répondu ; le domaine historique `lyricsplus.prjktla.my.id` était hors service et d'autres miroirs indisponibles, d'où la bascule automatique entre miroirs.
 - la chaîne de mise à jour a été exercée en réel : un build de test `0.0.9` a vu la release GitHub `v0.1.0` (« Mise à jour 0.1.0 disponible »), `overlayrics update` a téléchargé l'archive publiée, vérifié `SHA256SUMS`, extrait le binaire et remplacé l'exécutable (le fichier installé répond ensuite `overlayrics 0.1.0`) ; `overlayrics restart` a été vérifié après remplacement de l'exécutable sur disque (le démon relance le nouveau fichier et répond) ; le démon `0.3.0` face à la release `v0.3.0` répond « Overlayrics est à jour (version 0.3.0) » (et `0.2.0` face à `v0.1.0` répondait déjà « Overlayrics est à jour »).
 - le rendu hors écran `overlayrics render` (wgpu + cosmic-text) a été exercé sur llvmpipe avec Satoshi (48 px, 700, interligne 1,333) et comparé au moteur de référence `@braccato/core` 1.22.0 dans Chrome headless : sur la grille de 13 timestamps, MAE moyenne 1,56 / 255 et SSIM moyenne 0,960 (min 0,936, max 0,980) ; sur la vidéo 120 fps de 13 000 à 17 150 ms (499 images), MAE moyenne 1,95 et SSIM moyenne 0,952 ; 35 images sur 499 passent sous 0,94 (minimum 0,872 à 13 750 ms, décalage vertical de 2 à 4 px pendant environ 0,28 s au premier défilement, plus une image à 0,9396), les autres restant entre 0,94 et 0,962. Détails, méthode et limites dans [docs/AB_REPORT.md](docs/AB_REPORT.md) ; le protocole et les constantes citées sont dans [docs/ANIMATION_REFERENCE.md](docs/ANIMATION_REFERENCE.md).
@@ -381,7 +385,7 @@ Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur un
 
 - création de la surface `wlr-layer-shell`, affichage, transparence, clics traversants, mode édition à la souris et au clavier ;
 - rendu GPU réel (`wgpu` + `cosmic-text`), polices CJK/emojis, animations à l'écran et impact sur les FPS d'un jeu en plein écran ;
-- détection MPRIS/BlueZ réelle, icône tray, portail GlobalShortcuts réel (`xdg-desktop-portal-kde` : boîte de confirmation, raccourcis dans les réglages système KDE, reprise après refus) et fenêtre de réglages `egui` ;
+- rythme de lecture et positions figées de vrais lecteurs MPRIS, délai `Delay` d'un vrai transport BlueZ, latence d'un vrai graphe PipeWire (`pw-dump`), détection MPRIS/BlueZ réelle, icône tray, portail GlobalShortcuts réel (`xdg-desktop-portal-kde` : boîte de confirmation, raccourcis dans les réglages système KDE, reprise après refus) et fenêtre de réglages `egui` ;
 - le préréglage Minimal par-dessus un jeu en plein écran (lisibilité du contour, impact sur les FPS) ;
 - les objectifs de performance (**60–144 fps sans image sautée, < 2 % d'un cœur au repos, < 150 Mo de RAM**) ne sont **pas mesurés** sur GPU réel : aucun compositeur ni GPU matériel n'a tourné ici. La méthode de mesure (`ps`, capture 120 fps + `ffprobe`, `overlayrics diagnostics`) est fournie dans [docs/TEST_KDE.md](docs/TEST_KDE.md#performances-et-animations-060).
 

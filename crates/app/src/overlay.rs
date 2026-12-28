@@ -831,6 +831,13 @@ impl OverlayState {
                     broadcast = false;
                 }
             }
+            AppEvent::PipeWire(pw) => {
+                if self.daemon.handle_pipewire_output(pw) {
+                    self.sync_ui();
+                } else {
+                    broadcast = false;
+                }
+            }
             AppEvent::FetchDone {
                 generation,
                 key,

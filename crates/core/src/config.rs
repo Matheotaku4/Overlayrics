@@ -177,6 +177,10 @@ pub struct OverlayConfig {
     pub outline_width: f32,
     /// Global latency compensation in milliseconds (applied to lyric time).
     pub offset_ms: i32,
+    /// Automatic output latency compensation: BlueZ transport delay and
+    /// PipeWire default sink latency, applied at track start, on pause/resume
+    /// and when the output device changes. Added on top of `offset_ms`.
+    pub auto_offset: bool,
     /// Show the cover in the side panel when available.
     pub show_cover: bool,
     /// Show the source label under the lyrics. The credit required by some
@@ -208,6 +212,7 @@ impl Default for OverlayConfig {
             outline: true,
             outline_width: 1.5,
             offset_ms: 0,
+            auto_offset: true,
             show_cover: true,
             show_credit: true,
             show_instrumental: true,
@@ -572,6 +577,18 @@ mod tests {
         assert!(text.contains("[update]"), "{text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert!(!back.update.auto);
+    }
+
+    #[test]
+    fn auto_offset_defaults_on_for_old_configs() {
+        let cfg: Config = toml::from_str("[overlay]\noffset_ms = 50\n").unwrap();
+        assert_eq!(cfg.overlay.offset_ms, 50);
+        assert!(cfg.overlay.auto_offset);
+        let mut cfg = Config::default();
+        cfg.overlay.auto_offset = false;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(!back.overlay.auto_offset);
     }
 
     #[test]

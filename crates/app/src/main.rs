@@ -5,6 +5,7 @@
 mod daemon;
 mod ipc;
 mod media;
+mod output;
 mod overlay;
 mod render_cli;
 mod settings;
@@ -313,8 +314,8 @@ fn print_state_text(state: &StateSnapshot) {
         }
     );
     println!(
-        "  décalage  : global {} ms · morceau {} ms",
-        state.config.overlay.offset_ms, state.per_track_offset_ms
+        "  décalage  : global {} ms · morceau {} ms · sortie auto {:+} ms",
+        state.config.overlay.offset_ms, state.per_track_offset_ms, state.auto_offset_ms
     );
     if let Some(choice) = &state.manual_choice {
         println!("  choix     : {choice}");

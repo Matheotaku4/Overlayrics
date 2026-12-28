@@ -4,15 +4,16 @@
 //! `GetManagedObjects`/`GetAll` round trip every 600 ms is cheap and robust.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use overlayrics_core::model::TrackInfo;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant};
 
 use crate::daemon::AppEvent;
+use crate::output::{query_pipewire, BluezTransport, PipeWireOutput};
 
 /// A detected media player with its current track and position.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaPlayer {
     /// Unique id: `mpris:<bus name>` or `bluez:<object path>`.
     pub id: String,
@@ -22,6 +23,22 @@ pub struct MediaPlayer {
     pub status: String,
     pub track: TrackInfo,
     pub position_ms: u64,
+    /// Playback rate reported by the player (MPRIS `Rate`, 1.0 = normal).
+    pub rate: f64,
+}
+
+impl Default for MediaPlayer {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            bus: String::new(),
+            status: String::new(),
+            track: TrackInfo::default(),
+            position_ms: 0,
+            rate: 1.0,
+        }
+    }
 }
 
 impl MediaPlayer {
@@ -34,6 +51,17 @@ impl MediaPlayer {
 #[derive(Debug, Clone, Default)]
 pub struct MediaSnapshot {
     pub players: Vec<MediaPlayer>,
+    /// Active BlueZ media transport with its reported delay, when any.
+    pub bluez_transport: Option<BluezTransport>,
+}
+
+/// Normalize an MPRIS `Rate` value into the range accepted by the clock.
+fn normalize_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate > 0.0 {
+        rate.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -69,6 +97,25 @@ fn ov_u64(v: &OwnedVariant) -> Option<u64> {
     }
     if let Ok(n) = <i32>::try_from(v) {
         return u64::try_from(n).ok();
+    }
+    if let Ok(n) = <u16>::try_from(v) {
+        return Some(n as u64);
+    }
+    if let Ok(n) = <i16>::try_from(v) {
+        return u64::try_from(n).ok();
+    }
+    None
+}
+
+fn ov_f64(v: &OwnedVariant) -> Option<f64> {
+    if let Ok(x) = <f64>::try_from(v) {
+        return Some(x);
+    }
+    if let Ok(n) = <i64>::try_from(v) {
+        return Some(n as f64);
+    }
+    if let Ok(n) = <u64>::try_from(v) {
+        return Some(n as f64);
     }
     None
 }
@@ -222,6 +269,11 @@ async fn mpris_players(conn: &Connection) -> Vec<MediaPlayer> {
         } else {
             0
         };
+        let rate = props
+            .get("Rate")
+            .and_then(ov_f64)
+            .map(normalize_rate)
+            .unwrap_or(1.0);
         let mut display = pretty_name(&name);
         if let Some(root) = get_all_props(conn, &name, MPRIS_PATH, MPRIS_ROOT_IFACE).await {
             if let Some(identity) = root.get("Identity").and_then(ov_string) {
@@ -237,6 +289,7 @@ async fn mpris_players(conn: &Connection) -> Vec<MediaPlayer> {
             status,
             track,
             position_ms,
+            rate,
         });
     }
     out
@@ -248,7 +301,65 @@ async fn mpris_players(conn: &Connection) -> Vec<MediaPlayer> {
 
 type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
 
-async fn bluez_players(conn: &Connection) -> Vec<MediaPlayer> {
+/// Choose the active BlueZ transport with the largest delay. `Delay` uses
+/// 1/10 ms units; missing or zero delays are ignored.
+fn pick_bluez_transport(candidates: &[(String, String, String, u64)]) -> Option<BluezTransport> {
+    candidates
+        .iter()
+        .filter(|(_, _, state, delay)| state.eq_ignore_ascii_case("active") && *delay > 0)
+        .max_by_key(|(_, _, _, delay)| *delay)
+        .map(|(device, name, _, delay)| BluezTransport {
+            device: device.clone(),
+            name: name.clone(),
+            delay_ms: ((*delay + 5) / 10).min(u32::MAX as u64) as u32,
+        })
+}
+
+/// Extract the active A2DP transport and its delay from BlueZ managed objects.
+fn active_bluez_transport(objects: &ManagedObjects) -> Option<BluezTransport> {
+    let mut candidates: Vec<(String, String, String, u64)> = Vec::new();
+    for (path, ifaces) in objects {
+        let Some(props) = ifaces.get("org.bluez.MediaTransport1") else {
+            continue;
+        };
+        let state = props.get("State").and_then(ov_string).unwrap_or_default();
+        let delay = props.get("Delay").and_then(ov_u64).unwrap_or(0);
+        let device_path = props.get("Device").and_then(ov_string).unwrap_or_default();
+        let mut name = "Bluetooth".to_string();
+        if let Ok(dev_path) = OwnedObjectPath::try_from(device_path.clone()) {
+            if let Some(dev) = objects
+                .get(&dev_path)
+                .and_then(|m| m.get("org.bluez.Device1"))
+            {
+                if let Some(alias) = dev
+                    .get("Alias")
+                    .or_else(|| dev.get("Name"))
+                    .and_then(ov_string)
+                {
+                    name = alias;
+                }
+            }
+        }
+        let device = if device_path.is_empty() {
+            path.to_string()
+        } else {
+            device_path
+        };
+        candidates.push((device, name, state, delay));
+    }
+    pick_bluez_transport(&candidates)
+}
+
+fn merge_transport(current: &mut Option<BluezTransport>, next: Option<BluezTransport>) {
+    match (&*current, next) {
+        (_, None) => {}
+        (None, Some(t)) => *current = Some(t),
+        (Some(cur), Some(t)) if t.delay_ms > cur.delay_ms => *current = Some(t),
+        _ => {}
+    }
+}
+
+async fn bluez_players(conn: &Connection) -> (Vec<MediaPlayer>, Option<BluezTransport>) {
     let Ok(reply) = conn
         .call_method(
             Some("org.bluez"),
@@ -259,11 +370,12 @@ async fn bluez_players(conn: &Connection) -> Vec<MediaPlayer> {
         )
         .await
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let Ok(objects) = reply.body().deserialize::<ManagedObjects>() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
+    let transport = active_bluez_transport(&objects);
     let mut out = Vec::new();
     for (path, ifaces) in &objects {
         let Some(props) = ifaces.get("org.bluez.MediaPlayer1") else {
@@ -333,9 +445,10 @@ async fn bluez_players(conn: &Connection) -> Vec<MediaPlayer> {
             status,
             track,
             position_ms,
+            rate: 1.0,
         });
     }
-    out
+    (out, transport)
 }
 
 // ---------------------------------------------------------------------------
@@ -392,9 +505,13 @@ pub async fn run(tx: calloop::channel::Sender<AppEvent>) {
     let mut warned_system = false;
     let mut interval = tokio::time::interval(Duration::from_millis(600));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_pipewire: Option<Instant> = None;
+    let mut current_pipewire: Option<PipeWireOutput> = None;
+    let mut pipewire_sent = false;
     loop {
         interval.tick().await;
         let mut players: Vec<MediaPlayer> = Vec::new();
+        let mut bluez_transport: Option<BluezTransport> = None;
 
         // The session connection is kept once established (no reconnect loop
         // when no MPRIS player is currently running); `ensure` only leaves
@@ -402,19 +519,114 @@ pub async fn run(tx: calloop::channel::Sender<AppEvent>) {
         if let Some(conn) = ensure(&mut bus.session, false, &mut warned_session).await {
             players.extend(mpris_players(&conn).await);
             // Some BlueZ builds export MediaPlayer1 on the session bus.
-            players.extend(bluez_players(&conn).await);
+            let (list, transport) = bluez_players(&conn).await;
+            players.extend(list);
+            merge_transport(&mut bluez_transport, transport);
         }
         if let Some(conn) = ensure(&mut bus.system, true, &mut warned_system).await {
-            let list = bluez_players(&conn).await;
+            let (list, transport) = bluez_players(&conn).await;
             if !list.is_empty() || bus.system.is_some() {
                 players.extend(list);
             }
+            merge_transport(&mut bluez_transport, transport);
         }
         // Drop players without any track information (stopped, idle).
         players.retain(|p| !p.track.is_empty() || p.is_playing());
         // Deduplicate by id.
         players.sort_by(|a, b| a.id.cmp(&b.id));
         players.dedup_by(|a, b| a.id == b.id);
-        let _ = tx.send(AppEvent::Media(MediaSnapshot { players }));
+        let any_playing = players.iter().any(|p| p.is_playing());
+        let _ = tx.send(AppEvent::Media(MediaSnapshot {
+            players,
+            bluez_transport,
+        }));
+
+        // PipeWire default sink latency, via `pw-dump` (every 10 s while music
+        // plays, every 60 s at rest). Sent only when it changes.
+        let period = if any_playing {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(60)
+        };
+        let due = last_pipewire.map(|t| t.elapsed() >= period).unwrap_or(true);
+        if due {
+            last_pipewire = Some(Instant::now());
+            let res = tokio::task::spawn_blocking(query_pipewire)
+                .await
+                .ok()
+                .flatten();
+            if !pipewire_sent || res != current_pipewire {
+                current_pipewire = res;
+                pipewire_sent = true;
+                let _ = tx.send(AppEvent::PipeWire(current_pipewire.clone()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_is_normalized() {
+        assert_eq!(normalize_rate(1.0), 1.0);
+        assert_eq!(normalize_rate(1.5), 1.5);
+        assert_eq!(normalize_rate(0.0), 1.0);
+        assert_eq!(normalize_rate(-2.0), 1.0);
+        assert_eq!(normalize_rate(f64::NAN), 1.0);
+        assert_eq!(normalize_rate(10.0), 4.0);
+        assert_eq!(normalize_rate(0.01), 0.25);
+    }
+
+    #[test]
+    fn picks_active_bluez_transport_with_largest_delay() {
+        let none = pick_bluez_transport(&[]);
+        assert!(none.is_none());
+        // Idle transports expose a stale delay and must be ignored.
+        let idle = vec![(
+            "/org/bluez/hci0/dev_AA".to_string(),
+            "Casque".to_string(),
+            "idle".to_string(),
+            300u64,
+        )];
+        assert!(pick_bluez_transport(&idle).is_none());
+        let list = vec![
+            (
+                "/org/bluez/hci0/dev_AA".to_string(),
+                "Casque".to_string(),
+                "active".to_string(),
+                185u64,
+            ),
+            (
+                "/org/bluez/hci0/dev_BB".to_string(),
+                "Enceinte".to_string(),
+                "pending".to_string(),
+                900u64,
+            ),
+            (
+                "/org/bluez/hci0/dev_CC".to_string(),
+                "Écouteurs".to_string(),
+                "active".to_string(),
+                0u64,
+            ),
+        ];
+        let t = pick_bluez_transport(&list).unwrap();
+        assert_eq!(t.device, "/org/bluez/hci0/dev_AA");
+        assert_eq!(t.name, "Casque");
+        // 185 tenths of a millisecond -> 18.5 ms -> 19 ms.
+        assert_eq!(t.delay_ms, 19);
+        let mut current = None;
+        merge_transport(&mut current, Some(t));
+        assert_eq!(current.as_ref().unwrap().delay_ms, 19);
+        merge_transport(
+            &mut current,
+            Some(BluezTransport {
+                device: "/org/bluez/hci0/dev_DD".into(),
+                name: "Autre".into(),
+                delay_ms: 12,
+            }),
+        );
+        assert_eq!(current.as_ref().unwrap().device, "/org/bluez/hci0/dev_AA");
     }
 }
