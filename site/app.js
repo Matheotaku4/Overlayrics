@@ -535,18 +535,25 @@
     } finally {
       t.done();
     }
-    const res = await fetch(
-      "https://lrclib.net/api/search?track_name=Killer%20Queen&artist_name=Queen",
-      { headers: { Accept: "application/json" } }
-    );
-    if (res.ok) {
-      const list = await res.json();
-      if (Array.isArray(list)) {
-        const hit =
-          list.find((r) => r && r.hasWordSync && typeof r.lyricsfile === "string") ||
-          list.find((r) => r && typeof r.lyricsfile === "string" && r.lyricsfile.length > 0);
-        if (hit) return hit;
+    const t2 = timeout(8000);
+    try {
+      const res = await fetch(
+        "https://lrclib.net/api/search?track_name=Killer%20Queen&artist_name=Queen",
+        { headers: { Accept: "application/json" }, signal: t2.signal }
+      );
+      if (res.ok) {
+        const list = await res.json();
+        if (Array.isArray(list)) {
+          const hit =
+            list.find((r) => r && r.hasWordSync && typeof r.lyricsfile === "string") ||
+            list.find((r) => r && typeof r.lyricsfile === "string" && r.lyricsfile.length > 0);
+          if (hit) return hit;
+        }
       }
+    } catch (_) {
+      /* fall through to the cached copy or the retry button */
+    } finally {
+      t2.done();
     }
     throw new Error("LRCLIB did not return word-synced lyrics");
   }
@@ -988,10 +995,12 @@
         }
       }
       setCached(word.lit, word.lit.cache, "filter", "filter", filter);
-      const [dx, sx] = wobble(tMs, start);
+      const [dx, sx] = reduceMotion ? [0, 1] : wobble(tMs, start);
       const tx = dx.toFixed(4);
       for (const letter of word.letters) {
-        const [lift, swell] = letterWave(tMs, letter.waveStartMs, letter.waveDurMs, word.longWord);
+        const [lift, swell] = reduceMotion
+          ? [0, 1]
+          : letterWave(tMs, letter.waveStartMs, letter.waveDurMs, word.longWord);
         const tr = `translate(${tx}em, ${(-lift).toFixed(4)}em) scale(${(sx * swell).toFixed(4)}, ${swell.toFixed(4)})`;
         setCached(letter.baseEl, letter.baseCache, "transform", "transform", tr);
         setCached(letter.sungEl, letter.sungCache, "transform", "transform", tr);
@@ -1472,6 +1481,8 @@
       document.querySelectorAll(".seg [data-out]").forEach((b) => {
         b.setAttribute("aria-pressed", b.dataset.out === out ? "true" : "false");
       });
+      // The lyric time moves with the offset; snap the engine while paused.
+      if (!state.playing) view.reset = true;
       updateTelemetry();
       render();
     });
@@ -1481,6 +1492,7 @@
     learnedEl.checked = state.learned;
     learnedEl.addEventListener("change", () => {
       state.learned = learnedEl.checked;
+      if (!state.playing) view.reset = true;
       updateTelemetry();
       render();
     });

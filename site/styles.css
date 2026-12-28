@@ -716,7 +716,6 @@ code {
 .letter {
   display: inline-block;
   transform-origin: center center;
-  will-change: transform;
 }
 
 /* instrumental rows: three pulsing dots, 0.15 em wide, centred in a 1.1 em row */
