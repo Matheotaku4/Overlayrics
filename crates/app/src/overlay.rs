@@ -700,6 +700,7 @@ impl OverlayState {
         req.credit = self.daemon.lyrics.as_ref().and_then(|d| d.credit.as_ref());
         req.edit_mode = self.daemon.edit_mode;
         req.paused = self.daemon.track.is_some() && !self.daemon.playing;
+        req.reduced_motion = reduced_motion_enabled();
 
         let pixels = match renderer.render(&req) {
             Ok(p) => p,
@@ -1373,6 +1374,51 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for OverlayStat
             state.push_cfg_edit(cfg);
         }
     }
+}
+
+/// Reduced-motion preference: `OVERLAYRICS_REDUCED_MOTION=1` (or `true`,
+/// `yes`, `on`) wins; otherwise KDE's `AnimationDurationFactor=0` in
+/// `~/.config/kdeglobals` (Plasma's "Réduire les animations" setting) is
+/// honoured. Read once, because the value does not change during a frame.
+fn reduced_motion_enabled() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        if let Ok(v) = std::env::var("OVERLAYRICS_REDUCED_MOTION") {
+            let v = v.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
+            if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+                return false;
+            }
+        }
+        let Some(home) = std::env::var_os("HOME") else {
+            return false;
+        };
+        let path = std::path::PathBuf::from(home).join(".config/kdeglobals");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let mut in_kde = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_kde = line == "[KDE]";
+                continue;
+            }
+            if !in_kde {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "AnimationDurationFactor" {
+                    if let Ok(factor) = value.trim().parse::<f32>() {
+                        return factor <= 0.0;
+                    }
+                }
+            }
+        }
+        false
+    })
 }
 
 #[cfg(test)]

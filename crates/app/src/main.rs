@@ -6,6 +6,7 @@ mod daemon;
 mod ipc;
 mod media;
 mod overlay;
+mod render_cli;
 mod settings;
 mod shortcuts;
 mod tray;
@@ -148,6 +149,64 @@ enum Commands {
     Quit,
     /// Affiche la configuration effective (TOML)
     ShowConfig,
+    /// Rend une image PNG hors écran d'un fichier de paroles à un instant donné
+    /// (harnais de comparaison A/B, sans Wayland)
+    Render {
+        /// Fichier de paroles (.ttml, .lrc ou .txt)
+        #[arg(long)]
+        lyrics: String,
+        /// Temps des paroles en millisecondes
+        #[arg(long)]
+        time: u64,
+        /// Fichier PNG de sortie (ou dossier de sortie avec --sequence)
+        #[arg(long)]
+        out: String,
+        /// Rejoue les N millisecondes précédant --time pour retrouver l'état de lecture
+        #[arg(long, default_value_t = 0)]
+        preroll: u64,
+        /// Rend une séquence FROM:TO:FPS dans le dossier --out (lecture continue)
+        #[arg(long)]
+        sequence: Option<String>,
+        /// Style : karaoke, scroll ou panel
+        #[arg(long, default_value = "scroll")]
+        style: String,
+        /// Largeur en pixels
+        #[arg(long, default_value_t = 760)]
+        width: u32,
+        /// Hauteur en pixels
+        #[arg(long, default_value_t = 440)]
+        height: u32,
+        /// Facteur d'échelle
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        /// Taille de police en pixels logiques
+        #[arg(long, default_value_t = 44.0)]
+        font_size: f32,
+        /// Interligne
+        #[arg(long, default_value_t = 1.25)]
+        line_height: f32,
+        /// Famille de police (vide = police système)
+        #[arg(long, default_value = "")]
+        font_family: String,
+        /// N'affiche pas le fond arrondi
+        #[arg(long)]
+        no_background: bool,
+        /// N'affiche pas le contour des glyphes
+        #[arg(long)]
+        no_outline: bool,
+        /// N'affiche pas la source des paroles
+        #[arg(long)]
+        no_credit: bool,
+        /// N'affiche pas le titre et l'artiste
+        #[arg(long)]
+        no_track_info: bool,
+        /// N'affiche pas la pochette
+        #[arg(long)]
+        no_cover: bool,
+        /// Désactive les animations de mouvement (wobble, échelle, points)
+        #[arg(long)]
+        reduced_motion: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -385,7 +444,8 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
         | Commands::Settings { .. }
         | Commands::Watch
         | Commands::ShowConfig
-        | Commands::Update { .. } => {
+        | Commands::Update { .. }
+        | Commands::Render { .. } => {
             unreachable!()
         }
         Commands::Toggle => Command::Toggle,
@@ -840,6 +900,46 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", toml::to_string_pretty(&cfg)?);
             Ok(())
         }
+        Some(Commands::Render {
+            lyrics,
+            time,
+            out,
+            preroll,
+            sequence,
+            style,
+            width,
+            height,
+            scale,
+            font_size,
+            line_height,
+            font_family,
+            no_background,
+            no_outline,
+            no_credit,
+            no_track_info,
+            no_cover,
+            reduced_motion,
+        }) => render_cli::run(&render_cli::RenderArgs {
+            lyrics: lyrics.clone(),
+            time: *time,
+            out: out.clone(),
+            style: style.clone(),
+            width: *width,
+            height: *height,
+            scale: *scale,
+            font_size: *font_size,
+            line_height: *line_height,
+            font_family: font_family.clone(),
+            background: !*no_background,
+            outline: !*no_outline,
+            show_credit: !*no_credit,
+            show_track_info: !*no_track_info,
+            show_cover: !*no_cover,
+            show_instrumental: true,
+            reduced_motion: *reduced_motion,
+            preroll_ms: *preroll,
+            sequence: sequence.clone(),
+        }),
         Some(cmd) => run_client(cmd, cli.json),
     }
 }

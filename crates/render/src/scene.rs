@@ -2,12 +2,12 @@
 //! textured glyph quads) and rasterises glyphs into the CPU side of the glyph
 //! atlas. All coordinates are physical pixels.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use overlayrics_core::anim::{
-    self, focus_side_adjust, Easing, FocusConfig, FocusLook, PartState, ScrollRole,
+    self, Easing, FocusConfig, FocusLook, LineTiming, ScrollCurves, Transition,
 };
 use overlayrics_core::color::Rgba;
 use overlayrics_core::config::Style;
@@ -29,15 +29,42 @@ pub struct GlyphDraw {
     pub h: f32,
     /// `[u0, v0, u1, v1]` in the glyph atlas.
     pub uv: [f32; 4],
-    /// Colour before the sweep boundary.
+    /// Colour of a plain glyph (no sweep): fade-in overlays, base text.
     pub color_a: [f32; 4],
-    /// Colour after the sweep boundary.
+    /// Colour of the sung overlay (sweep glyphs) or glow source coverage.
     pub color_b: [f32; 4],
-    /// Screen-space sweep boundaries in pixels.
+    /// Sweep stops `(e0, e1)` in widths of the timed part.
     pub sweep: [f32; 2],
+    /// Glyph span in widths of the timed part: `(offset, width)`.
+    pub word: [f32; 2],
+    /// Draw the glyph as a sweep-masked overlay (`color_b`, alpha x lit).
     pub use_sweep: bool,
-    pub blur: f32,
+    /// Mirror the sweep for right-to-left words.
+    pub rtl: bool,
     pub is_color: bool,
+    /// Render white coverage of the lit overlay (source of a glow layer).
+    pub mask: bool,
+}
+
+/// What the renderer must do with a batch of glyph instances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GlyphEffect {
+    /// Draw straight onto the target.
+    Direct,
+    /// Render to a scratch layer, blur with a Gaussian of `sigma_px` and
+    /// composite the layer (focus blur).
+    FocusBlur { sigma_px: f32 },
+    /// Render the mask glyphs to a scratch layer, blur with `sigma_px` and
+    /// composite white at 50 % alpha (word glow).
+    Glow { sigma_px: f32 },
+}
+
+/// A range of glyphs drawn with one effect, in paint order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphBatch {
+    pub start: u32,
+    pub end: u32,
+    pub effect: GlyphEffect,
 }
 
 /// A rounded shape (panel, cover art, dot, ring, handle).
@@ -69,8 +96,21 @@ pub struct GlyphUpload {
 pub struct Scene {
     pub shapes: Vec<ShapeDraw>,
     pub glyphs: Vec<GlyphDraw>,
+    pub batches: Vec<GlyphBatch>,
     pub glyph_uploads: Vec<GlyphUpload>,
     pub atlas_reset: bool,
+}
+
+impl Scene {
+    /// Append glyphs and record the effect applied to them.
+    pub fn add_glyphs(&mut self, glyphs: impl IntoIterator<Item = GlyphDraw>, effect: GlyphEffect) {
+        let start = self.glyphs.len() as u32;
+        self.glyphs.extend(glyphs);
+        let end = self.glyphs.len() as u32;
+        if end > start {
+            self.batches.push(GlyphBatch { start, end, effect });
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,11 +187,80 @@ struct AtlasEntry {
 
 #[derive(Clone, Copy, Debug)]
 struct Paint {
-    a: [f32; 4],
-    b: [f32; 4],
+    /// Plain colour.
+    color: [f32; 4],
+    /// Sung colour for a sweep overlay, or coverage colour for a glow mask.
+    sweep_color: [f32; 4],
+    /// Sweep stops in part widths.
     sweep: [f32; 2],
+    /// Glyph span in part widths.
+    word: [f32; 2],
     use_sweep: bool,
-    blur: f32,
+    rtl: bool,
+    mask: bool,
+}
+
+impl Paint {
+    fn plain(color: [f32; 4]) -> Self {
+        Self {
+            color,
+            sweep_color: color,
+            sweep: [0.0, 1.0],
+            word: [0.0, 1.0],
+            use_sweep: false,
+            rtl: false,
+            mask: false,
+        }
+    }
+
+    /// Sung overlay painted through the sweep mask at the glyph's span.
+    fn sweep(color: [f32; 4], sweep: [f32; 2], word: [f32; 2], rtl: bool) -> Self {
+        Self {
+            color,
+            sweep_color: color,
+            sweep,
+            word,
+            use_sweep: true,
+            rtl,
+            mask: false,
+        }
+    }
+
+    /// Glow source: white coverage of the overlay, masked by the sweep when
+    /// `use_sweep` is set.
+    fn mask(
+        coverage: [f32; 4],
+        sweep: [f32; 2],
+        word: [f32; 2],
+        rtl: bool,
+        use_sweep: bool,
+    ) -> Self {
+        Self {
+            color: coverage,
+            sweep_color: coverage,
+            sweep,
+            word,
+            use_sweep,
+            rtl,
+            mask: true,
+        }
+    }
+
+    /// Scale the alpha of the painted colour.
+    fn faded(mut self, k: f32) -> Self {
+        self.color[3] *= k;
+        self.sweep_color[3] *= k;
+        self
+    }
+}
+
+/// Animated geometry of one glyph of a timed part.
+#[derive(Clone, Copy)]
+struct GlyphAnim {
+    index: usize,
+    tr: Transform,
+    /// Glyph span in widths of its timed part: `(offset, width)`.
+    span: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -195,61 +304,6 @@ fn mix_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
-/// Separable Gaussian blur of a single-channel alpha plane.
-fn gaussian_blur(plane: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
-    let radius = (sigma * 2.2).ceil().max(1.0) as i32;
-    let mut kernel = Vec::with_capacity((radius * 2 + 1) as usize);
-    let mut sum = 0.0f32;
-    for i in -radius..=radius {
-        let x = i as f32 / sigma;
-        let v = (-0.5 * x * x).exp();
-        kernel.push(v);
-        sum += v;
-    }
-    for k in &mut kernel {
-        *k /= sum;
-    }
-    let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut acc = 0.0f32;
-            for (k, weight) in kernel.iter().enumerate() {
-                let sx = (x as i32 + k as i32 - radius).clamp(0, (w - 1) as i32) as usize;
-                acc += plane[row + sx] * weight;
-            }
-            tmp[row + x] = acc;
-        }
-    }
-    let mut out = vec![0.0f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = 0.0f32;
-            for (k, weight) in kernel.iter().enumerate() {
-                let sy = (y as i32 + k as i32 - radius).clamp(0, (h - 1) as i32) as usize;
-                acc += tmp[sy * w + x] * weight;
-            }
-            out[y * w + x] = acc;
-        }
-    }
-    out
-}
-
-#[derive(Default)]
-struct EmitSets {
-    under: Vec<GlyphDraw>,
-    glows: Vec<GlyphDraw>,
-    regular: Vec<GlyphDraw>,
-}
-
-impl EmitSets {
-    fn flush(self, out: &mut Vec<GlyphDraw>) {
-        out.extend(self.under);
-        out.extend(self.glows);
-        out.extend(self.regular);
-    }
-}
-
 fn quad(
     raw: &RawGlyph,
     e: &AtlasEntry,
@@ -277,46 +331,57 @@ fn quad(
         w,
         h,
         uv: [e.u0, e.v0, e.u1, e.v1],
-        color_a: paint.a,
-        color_b: paint.b,
+        color_a: paint.color,
+        color_b: paint.sweep_color,
         sweep: paint.sweep,
+        word: paint.word,
         use_sweep: paint.use_sweep,
-        blur: paint.blur,
+        rtl: paint.rtl,
         is_color: e.is_color,
+        mask: paint.mask,
     }
 }
 
-fn scale_quad(q: &mut GlyphDraw, scale: f32, cx: f32, cy: f32) {
+/// Scale every quad of a line about `(ox, oy)` (the line transform-origin).
+fn scale_glyphs(quads: &mut [GlyphDraw], scale: f32, ox: f32, oy: f32) {
     if (scale - 1.0).abs() <= 0.0005 {
         return;
     }
-    q.x = cx + (q.x - cx) * scale;
-    q.y = cy + (q.y - cy) * scale;
-    q.w *= scale;
-    q.h *= scale;
-}
-
-fn scale_quads(quads: &mut [GlyphDraw], scale: f32, cx: f32, cy: f32) {
     for q in quads.iter_mut() {
-        scale_quad(q, scale, cx, cy);
+        q.x = ox + (q.x - ox) * scale;
+        q.y = oy + (q.y - oy) * scale;
+        q.w *= scale;
+        q.h *= scale;
     }
 }
 
-/// Push the outline copies of one glyph into the under layer (drawn before
-/// the glows and the glyphs).
+/// Outline copies of one glyph, pushed as a plain paint before the glyph.
 fn push_outline(
-    sets: &mut EmitSets,
+    out: &mut Vec<GlyphDraw>,
     raw: &RawGlyph,
     e: &AtlasEntry,
     tr: Transform,
-    outline: Option<(Paint, f32)>,
+    paint: Paint,
+    dist: f32,
 ) {
-    if let Some((paint, dist)) = outline {
-        for (dx, dy) in OUTLINE_DIRS {
-            sets.under
-                .push(quad(raw, e, paint, tr, (dx * dist, dy * dist)));
+    for (dx, dy) in OUTLINE_DIRS {
+        out.push(quad(raw, e, paint, tr, (dx * dist, dy * dist)));
+    }
+}
+
+/// True when the first strong character of `text` is right-to-left.
+fn is_rtl_text(text: &str) -> bool {
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if matches!(cp, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+        {
+            return true;
+        }
+        if ch.is_alphabetic() {
+            return false;
         }
     }
+    false
 }
 
 /// Byte spans of whitespace-separated words in `text`, as Better Lyrics
@@ -380,16 +445,83 @@ fn find_span<T>(spans: &[(usize, usize, T)], pos: usize) -> Option<usize> {
         .or_else(|| spans.iter().rposition(|(s, _, _)| pos >= *s))
 }
 
-/// Scroll state of the Better Lyrics animation: `prev` and `anim_start`
-/// drive the timed row glides from the previous active row.
-#[derive(Clone, Copy, Default)]
+/// Interruptible opacity, blur and scale of one row's focus look.
+#[derive(Clone, Copy, Debug)]
+struct FocusTrans {
+    opacity: Transition,
+    blur: Transition,
+    scale: Transition,
+}
+
+impl Default for FocusTrans {
+    fn default() -> Self {
+        Self::snap(FocusLook {
+            opacity: 1.0,
+            blur_px: 0.0,
+            scale: anim::BL_REST_SCALE,
+        })
+    }
+}
+
+impl FocusTrans {
+    fn snap(look: FocusLook) -> Self {
+        Self {
+            opacity: Transition::new(look.opacity),
+            blur: Transition::new(look.blur_px),
+            scale: Transition::new(look.scale),
+        }
+    }
+
+    /// Retarget towards `look` from the current value at `now`.
+    fn retarget(&mut self, look: FocusLook, now: f32) {
+        self.opacity.retarget(
+            look.opacity,
+            now,
+            anim::FOCUS_TRANSITION_MS,
+            anim::FOCUS_EASING.easing(),
+        );
+        self.blur.retarget(
+            look.blur_px,
+            now,
+            anim::FOCUS_TRANSITION_MS,
+            anim::FOCUS_EASING.easing(),
+        );
+        self.scale.retarget(
+            look.scale,
+            now,
+            anim::LINE_SCALE_MS,
+            anim::LINE_EASING.easing(),
+        );
+    }
+
+    fn look(&self, now: f32) -> FocusLook {
+        FocusLook {
+            opacity: self.opacity.value(now).clamp(0.0, 1.0),
+            blur_px: self.blur.value(now).max(0.0),
+            scale: self.scale.value(now).clamp(0.5, 1.2),
+        }
+    }
+}
+
+/// State of the Better Lyrics scrolling: additive per-row motion curves, the
+/// committed layout scroll position, and per-row focus transitions.
+#[derive(Default)]
 struct ScrollState {
     fingerprint: u64,
-    active: Option<usize>,
-    last_ms: f32,
     initialized: bool,
-    prev: Option<usize>,
-    anim_start: f32,
+    last_ms: f32,
+    /// Row whose layout top is the origin of `committed_top`.
+    center: Option<usize>,
+    /// Literal singing row of the last pass (line scale and highlight).
+    scale_active: Option<usize>,
+    /// Focus row of the last pass (`.blyrics--active`, host focus look).
+    focus: Option<usize>,
+    /// Lead line whose scroll target was last committed.
+    committed_lead: Option<usize>,
+    committed_top: f32,
+    curves: Vec<ScrollCurves>,
+    effects: Vec<FocusTrans>,
+    targets: Vec<FocusLook>,
 }
 
 /// Which lyric line is active, and which one just stopped being active, so
@@ -429,6 +561,9 @@ struct Ctx<'a, 'b> {
     palette: &'a Palette,
     outline: Option<Outline>,
     focus: FocusConfig,
+    reduced_motion: bool,
+    /// True when the lyric time jumped since the last frame (seek).
+    jump: bool,
 }
 
 impl Ctx<'_, '_> {
@@ -537,7 +672,6 @@ pub struct SceneBuilder {
     layouts: HashMap<LayoutKey, Buffer>,
     atlas_size: u32,
     atlas: HashMap<cosmic_text::CacheKey, AtlasEntry>,
-    glow_atlas: HashMap<(cosmic_text::CacheKey, u32), Option<AtlasEntry>>,
     atlas_x: u32,
     atlas_y: u32,
     atlas_row: u32,
@@ -545,6 +679,9 @@ pub struct SceneBuilder {
     reset_requested: bool,
     scroll: ScrollState,
     highlight: HighlightTrack,
+    last_time_ms: f32,
+    has_frame: bool,
+    time_jumped: bool,
 }
 
 impl SceneBuilder {
@@ -560,7 +697,6 @@ impl SceneBuilder {
             layouts: HashMap::new(),
             atlas_size,
             atlas: HashMap::new(),
-            glow_atlas: HashMap::new(),
             atlas_x: 0,
             atlas_y: 0,
             atlas_row: 0,
@@ -568,15 +704,18 @@ impl SceneBuilder {
             reset_requested: false,
             scroll: ScrollState::default(),
             highlight: HighlightTrack::default(),
+            last_time_ms: 0.0,
+            has_frame: false,
+            time_jumped: false,
         }
     }
 
     /// Remember which lyric line is active. `None` means no lyric line is
     /// active right now (intro, instrumental gap); the previous line then
-    /// fades its highlight out.
-    fn note_active_line(&mut self, doc_fp: u64, line_idx: Option<usize>, t_ms: f32) {
+    /// fades its highlight out. A seek resets the fade.
+    fn note_active_line(&mut self, doc_fp: u64, line_idx: Option<usize>, t_ms: f32, jump: bool) {
         let hl = &mut self.highlight;
-        if !hl.valid || hl.doc_fp != doc_fp {
+        if !hl.valid || hl.doc_fp != doc_fp || jump {
             *hl = HighlightTrack {
                 doc_fp,
                 active: line_idx,
@@ -603,13 +742,19 @@ impl SceneBuilder {
         if t_ms < hl.prev_left_ms {
             return 0.0;
         }
-        let elapsed = t_ms - hl.prev_left_ms;
-        anim::fade_out(elapsed)
+        anim::fade_out(t_ms - hl.prev_left_ms)
     }
 
     /// Build one frame. Retries once if the glyph atlas filled up.
     pub fn build(&mut self, req: &FrameRequest<'_>, width: u32, height: u32) -> Result<Scene> {
         self.pending_uploads.clear();
+        // A backward or large forward time jump is a seek: the animation state
+        // snaps instead of replaying stale transitions.
+        let t = req.time_ms as f32;
+        self.time_jumped =
+            self.has_frame && (t + 1.0 < self.last_time_ms || t > self.last_time_ms + 500.0);
+        self.last_time_ms = t;
+        self.has_frame = true;
         if self.reset_requested {
             self.clear_atlas();
             self.reset_requested = false;
@@ -628,7 +773,6 @@ impl SceneBuilder {
 
     fn clear_atlas(&mut self) {
         self.atlas.clear();
-        self.glow_atlas.clear();
         self.atlas_x = 0;
         self.atlas_y = 0;
         self.atlas_row = 0;
@@ -772,65 +916,6 @@ impl SceneBuilder {
         Some(entry)
     }
 
-    /// Blurred copy of a glyph, used for the bloom and the emphasis halo.
-    /// `sigma_px` is the Gaussian standard deviation in physical pixels; the
-    /// entry is cached in the atlas per glyph and per quarter-pixel sigma and
-    /// expanded by the halo radius on every side.
-    fn ensure_glow(&mut self, key: &cosmic_text::CacheKey, sigma_px: f32) -> Option<AtlasEntry> {
-        if self.reset_requested {
-            return None;
-        }
-        let bucket = (sigma_px.max(0.5) * 4.0).round() as u32;
-        let gkey = (*key, bucket);
-        if let Some(entry) = self.glow_atlas.get(&gkey) {
-            return *entry;
-        }
-        let Some((left, top, w, h, data)) = self.swash_image(key) else {
-            self.glow_atlas.insert(gkey, None);
-            return None;
-        };
-        let count = (w * h) as usize;
-        if data.len() != count {
-            // Colour glyphs (emoji) are drawn without a halo.
-            self.glow_atlas.insert(gkey, None);
-            return None;
-        }
-        let sigma = (bucket as f32 / 4.0).max(1.0);
-        let pad = (sigma * 2.2).ceil() as u32;
-        let gw = w + pad * 2;
-        let gh = h + pad * 2;
-        let mut plane = vec![0.0f32; (gw * gh) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                plane[((y + pad) * gw + x + pad) as usize] =
-                    data[(y * w + x) as usize] as f32 / 255.0;
-            }
-        }
-        let blurred = gaussian_blur(&plane, gw as usize, gh as usize, sigma);
-        let peak = blurred.iter().fold(0.0f32, |m, v| m.max(*v));
-        if peak <= 1e-4 {
-            self.glow_atlas.insert(gkey, None);
-            return None;
-        }
-        let (ax, ay) = self.alloc_atlas_rect(gw, gh)?;
-        let gain = 1.0 / peak;
-        let mut pixels = Vec::with_capacity((gw * gh * 4) as usize);
-        for v in &blurred {
-            let a = (v * gain * 255.0).round().clamp(0.0, 255.0) as u8;
-            pixels.extend_from_slice(&[255, 255, 255, a]);
-        }
-        let entry = self.atlas_entry(ax, ay, gw, gh, left - pad as i32, top + pad as i32, false);
-        self.pending_uploads.push(GlyphUpload {
-            x: ax,
-            y: ay,
-            w: gw,
-            h: gh,
-            data: pixels,
-        });
-        self.glow_atlas.insert(gkey, Some(entry));
-        Some(entry)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn shape_text(
         &mut self,
@@ -936,40 +1021,24 @@ impl SceneBuilder {
         let shaped = self.shape_text(
             text, size_px, weight, ctx.family, ctx.lh, max_w, align, x, y,
         );
-        let paint = Paint {
-            a: ctx.col(color, alpha),
-            b: ctx.col(color, alpha),
-            sweep: [0.0, 0.0],
-            use_sweep: false,
-            blur: 0.0,
-        };
-        let mut sets = EmitSets::default();
-        for raw in &shaped.glyphs {
-            let Some(e) = self.ensure_glyph(&raw.cache_key) else {
-                continue;
-            };
-            if let Some(o) = &ctx.outline {
-                let op = Paint {
-                    a: ctx.col(o.color, 0.5 * alpha),
-                    b: ctx.col(o.color, 0.5 * alpha),
-                    sweep: [0.0, 0.0],
-                    use_sweep: false,
-                    blur: 0.0,
-                };
-                for (dx, dy) in OUTLINE_DIRS {
-                    sets.under.push(quad(
-                        raw,
-                        &e,
-                        op,
-                        Transform::IDENTITY,
-                        (dx * o.dist, dy * o.dist),
-                    ));
+        let paint = Paint::plain(ctx.col(color, alpha));
+        if let Some(o) = &ctx.outline {
+            let op = Paint::plain(ctx.col(o.color, 0.5 * alpha));
+            let mut under = Vec::new();
+            for raw in &shaped.glyphs {
+                if let Some(e) = self.ensure_glyph(&raw.cache_key) {
+                    push_outline(&mut under, raw, &e, Transform::IDENTITY, op, o.dist);
                 }
             }
-            sets.regular
-                .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
+            scene.add_glyphs(under, GlyphEffect::Direct);
         }
-        sets.flush(&mut scene.glyphs);
+        let mut regular = Vec::new();
+        for raw in &shaped.glyphs {
+            if let Some(e) = self.ensure_glyph(&raw.cache_key) {
+                regular.push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
+            }
+        }
+        scene.add_glyphs(regular, GlyphEffect::Direct);
         shaped.height.max(size_px * 1.05)
     }
 
@@ -1083,6 +1152,8 @@ impl SceneBuilder {
             palette,
             outline,
             focus,
+            reduced_motion: req.reduced_motion,
+            jump: self.time_jumped,
         };
         let mut scene = Scene::default();
 
@@ -1383,7 +1454,11 @@ impl SceneBuilder {
     ) {
         let base_r = font_px * 0.075;
         for i in 0..3usize {
-            let (_phase, scale) = anim::instrumental_dot(t_ms as f32, i);
+            let (_phase, scale) = if ctx.reduced_motion {
+                (0.0, 1.0)
+            } else {
+                anim::instrumental_dot(t_ms as f32, i)
+            };
             let r = base_r * scale;
             let x = cx + (i as f32 - 1.0) * base_r * 3.0;
             scene.shapes.push(ShapeDraw {
@@ -1443,8 +1518,9 @@ impl SceneBuilder {
     }
 
     /// Better Lyrics default theme: line-synced words fade in one word every
-    /// 50 ms with a halo, a wobble and the letter lift wave; word-timed parts
-    /// sweep, glow, wobble and stagger their letters.
+    /// 50 ms with a halo, a wobble and the letter wave; word-timed parts
+    /// sweep with the linear gradient mask, glow, wobble and staggered
+    /// letters. Reduced motion drops the wobble, the wave and the scale.
     #[allow(clippy::too_many_arguments)]
     fn draw_line_blyrics(
         &mut self,
@@ -1479,34 +1555,32 @@ impl SceneBuilder {
             spec.active && spec.synced && spec.word_level && !spec.words.is_empty();
         let line_highlight = spec.active && spec.synced && !word_highlight;
         let alpha_mul = if spec.is_bg { 0.85 } else { 1.0 };
+        // The host focus opacity and blur apply to the whole line, highlight
+        // and glow included (the engine's highlight element lives inside the
+        // line element); only the resting branch below folds it separately.
+        let lit_mul = alpha_mul * spec.focus_opacity.clamp(0.0, 1.0);
+        let line_glyph_start = scene.glyphs.len();
 
-        let mut sets = EmitSets::default();
         let outline_alpha = if spec.active {
             0.6
         } else {
             0.6 * spec.focus_opacity
         };
-        let outline_paint = ctx.outline.as_ref().map(|o| {
-            (
-                Paint {
-                    a: ctx.col(o.color, outline_alpha),
-                    b: ctx.col(o.color, outline_alpha),
-                    sweep: [0.0, 0.0],
-                    use_sweep: false,
-                    blur: 0.0,
-                },
-                o.dist,
-            )
-        });
+        let outline_paint = ctx
+            .outline
+            .as_ref()
+            .map(|o| (Paint::plain(ctx.col(o.color, outline_alpha)), o.dist));
 
         if !word_highlight && !line_highlight {
             // Inactive or plain line: uniform text. A line that just stopped
             // being active blends from the highlight colour back to the
-            // resting colour over 500ms.
+            // resting colour over 500 ms.
+            // `--blyrics-inactive-opacity: 0.3`: resting lines are white at
+            // 30 %, dimmed further by the focus opacity.
             let base_alpha = if spec.active {
                 0.9
             } else {
-                0.88 * spec.focus_opacity.clamp(0.0, 1.0)
+                0.3 * spec.focus_opacity.clamp(0.0, 1.0)
             } * alpha_mul;
             let base = ctx.col(spec.unsung, base_alpha);
             let color = if spec.exit_fade > 0.0 {
@@ -1515,315 +1589,63 @@ impl SceneBuilder {
             } else {
                 base
             };
-            let paint = Paint {
-                a: color,
-                b: color,
-                sweep: [0.0, 0.0],
-                use_sweep: false,
-                blur: if spec.active { 0.0 } else { spec.blur },
+            let paint = Paint::plain(color);
+            let mut under = Vec::new();
+            let mut regular = Vec::with_capacity(shaped.glyphs.len());
+            for (i, raw) in shaped.glyphs.iter().enumerate() {
+                let Some(e) = entries[i] else { continue };
+                if let Some((op, dist)) = outline_paint {
+                    push_outline(&mut under, raw, &e, Transform::IDENTITY, op, dist);
+                }
+                regular.push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
+            }
+            scene.add_glyphs(under, GlyphEffect::Direct);
+            // Focus blur of a non-active line goes through a separable GPU
+            // Gaussian pass with the line's continuous sigma.
+            let effect = if !spec.active && spec.blur > 0.05 {
+                GlyphEffect::FocusBlur {
+                    sigma_px: spec.blur,
+                }
+            } else {
+                GlyphEffect::Direct
             };
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
-                sets.regular
-                    .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
-            }
+            scene.add_glyphs(regular, effect);
         } else if line_highlight {
-            // Line-synced lyrics: Better Lyrics reveals the line word by word
-            // (one word every 50ms), each word fading in over 330ms with a
-            // halo, a short wobble and the letter lift wave.
-            let spans = text_word_spans(spec.text);
-            let spans3: Vec<(usize, usize, usize)> = spans
-                .iter()
-                .enumerate()
-                .map(|(i, (s, e))| (*s, *e, i))
-                .collect();
-            let glyph_word: Vec<Option<usize>> = shaped
-                .glyphs
-                .iter()
-                .map(|g| find_span(&spans3, g.start))
-                .collect();
-            let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let Some(widx) = glyph_word[i] else { continue };
-                let x0 = (raw.x + e.left) as f32;
-                let x1 = x0 + e.w as f32;
-                let ent = word_ext
-                    .entry((raw.run, widx))
-                    .or_insert((f32::MAX, f32::MIN));
-                ent.0 = ent.0.min(x0);
-                ent.1 = ent.1.max(x1);
-            }
-            let a_unsung = ctx.col(spec.unsung, 0.8 * alpha_mul);
-            let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
-            let line_start = spec.line_start as f32;
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let gx = (raw.x + e.left) as f32;
-                let gy = (raw.y - e.top) as f32;
-                let gw = e.w as f32;
-                let gh = e.h as f32;
-                let Some(widx) = glyph_word[i] else {
-                    let paint = Paint {
-                        a: a_unsung,
-                        b: a_unsung,
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
-                        blur: 0.0,
-                    };
-                    push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
-                    sets.regular
-                        .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
-                    continue;
-                };
-                let wstart = line_start + widx as f32 * anim::LINE_SYNCED_WORD_DELAY_MS;
-                let (dx_em, sx) = anim::wobble(t, wstart);
-                let (lift_em, _) = anim::letter_wave(t, wstart, anim::LETTER_WAVE_MS, false);
-                let (wx0, wx1) = word_ext
-                    .get(&(raw.run, widx))
-                    .copied()
-                    .unwrap_or((gx, gx + gw));
-                let tr = Transform {
-                    x_scale: sx,
-                    y_scale: 1.0,
-                    pivot_x: (wx0 + wx1) * 0.5,
-                    pivot_y: gy + gh,
-                    dx: dx_em * spec.font_px,
-                    lift_y: -lift_em * spec.font_px,
-                };
-                let filled = anim::fade_in(t, wstart);
-                let color = mix_rgba(a_unsung, b_sung, filled);
-                let paint = Paint {
-                    a: color,
-                    b: color,
-                    sweep: [0.0, 0.0],
-                    use_sweep: false,
-                    blur: 0.0,
-                };
-                push_outline(&mut sets, raw, &e, tr, outline_paint);
-                if spec.draw_glow && !spec.is_bg && filled > 0.01 {
-                    let gop = anim::glow_opacity(t, wstart, wstart);
-                    if gop > 0.015 {
-                        let sigma = spec.font_px * anim::GLOW_RADIUS_EM * 0.5;
-                        if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma) {
-                            let gp = Paint {
-                                a: ctx.col(spec.sung, gop * filled * alpha_mul),
-                                b: ctx.col(spec.sung, gop * filled * alpha_mul),
-                                sweep: [0.0, 0.0],
-                                use_sweep: false,
-                                blur: 0.0,
-                            };
-                            sets.glows.push(quad(raw, &ge, gp, tr, (0.0, 0.0)));
-                        }
-                    }
-                }
-                sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
-            }
+            emit_line_synced_text(
+                scene,
+                ctx,
+                spec,
+                &shaped,
+                &entries,
+                outline_paint,
+                t,
+                lit_mul,
+            );
         } else {
-            // Word / syllable level (rich sync): per-part sweep, halo, wobble
-            // and staggered letter wave as in Better Lyrics.
-            let spans = word_spans(spec.words);
-            let spans3: Vec<(usize, usize, usize)> = spans
-                .iter()
-                .enumerate()
-                .map(|(i, (s, e))| (*s, *e, i))
-                .collect();
-            let first_start = spans.first().map(|s| s.0).unwrap_or(0);
-            // (start, end, (start_ms, end_ms)) per timed part of each word.
-            type PartTiming = (usize, usize, (u64, u64));
-            let part_spans_all: Vec<Vec<PartTiming>> = spec
-                .words
-                .iter()
-                .map(|w| {
-                    part_spans(w)
-                        .into_iter()
-                        .map(|(s, e, _, b, e2)| (s, e, (b, e2)))
-                        .collect()
-                })
-                .collect();
-            let glyph_word: Vec<Option<usize>> = shaped
-                .glyphs
-                .iter()
-                .map(|g| {
-                    let rel = g.start.saturating_sub(first_start);
-                    find_span(&spans3, rel)
-                })
-                .collect();
-            let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
-            let mut part_ext: HashMap<(usize, usize, usize), (f32, f32)> = HashMap::new();
-            let mut part_letter_count: HashMap<(usize, usize), usize> = HashMap::new();
-            let mut letter_map: HashMap<(usize, usize, usize, usize), usize> = HashMap::new();
-            let mut glyph_letter: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
-            let mut glyph_part: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let Some(widx) = glyph_word[i] else { continue };
-                let x0 = (raw.x + e.left) as f32;
-                let x1 = x0 + e.w as f32;
-                let ent = word_ext
-                    .entry((raw.run, widx))
-                    .or_insert((f32::MAX, f32::MIN));
-                ent.0 = ent.0.min(x0);
-                ent.1 = ent.1.max(x1);
-                let wstart = spans[widx].0;
-                let rel = raw.start.saturating_sub(wstart);
-                let pidx = find_span(&part_spans_all[widx], rel).unwrap_or(0);
-                glyph_part[i] = Some(pidx);
-                let ent = part_ext
-                    .entry((raw.run, widx, pidx))
-                    .or_insert((f32::MAX, f32::MIN));
-                ent.0 = ent.0.min(x0);
-                ent.1 = ent.1.max(x1);
-                let lkey = (widx, pidx, raw.run, raw.start);
-                let count = part_letter_count.entry((widx, pidx)).or_insert(0);
-                let lidx = *letter_map.entry(lkey).or_insert_with(|| {
-                    let idx = *count;
-                    *count += 1;
-                    idx
-                });
-                glyph_letter[i] = Some(lidx);
-            }
-            let a_unsung = ctx.col(spec.unsung, 0.8 * alpha_mul);
-            let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
-            for (i, raw) in shaped.glyphs.iter().enumerate() {
-                let Some(e) = entries[i] else { continue };
-                let gx = (raw.x + e.left) as f32;
-                let gy = (raw.y - e.top) as f32;
-                let gw = e.w as f32;
-                let gh = e.h as f32;
-                let (Some(widx), Some(pidx), Some(lidx)) =
-                    (glyph_word[i], glyph_part[i], glyph_letter[i])
-                else {
-                    let paint = Paint {
-                        a: a_unsung,
-                        b: a_unsung,
-                        sweep: [0.0, 0.0],
-                        use_sweep: false,
-                        blur: 0.0,
-                    };
-                    push_outline(&mut sets, raw, &e, Transform::IDENTITY, outline_paint);
-                    sets.regular
-                        .push(quad(raw, &e, paint, Transform::IDENTITY, (0.0, 0.0)));
-                    continue;
-                };
-                let w = &spec.words[widx];
-                let wstart = w.start_ms;
-                let wend = w.end_ms.max(wstart + 1);
-                let (pstart, pend) = part_spans_all[widx]
-                    .get(pidx)
-                    .map(|(_, _, (b, e2))| (*b, *e2))
-                    .unwrap_or((wstart, wend));
-                let pstart_f = pstart as f32;
-                let pend_f = pend as f32;
-                let p_dur = (pend_f - pstart_f).max(0.0);
-                let zero_dur = p_dur <= 0.0;
-                let (ax0, ax1) = part_ext
-                    .get(&(raw.run, widx, pidx))
-                    .copied()
-                    .unwrap_or((gx, gx + gw));
-                let (wx0, wx1) = word_ext
-                    .get(&(raw.run, widx))
-                    .copied()
-                    .unwrap_or((gx, gx + gw));
-                let state = anim::part_state(t_ms, pstart, pend);
-                let (filled, sweep) = if zero_dur {
-                    (anim::fade_in(t, pstart_f), None)
-                } else {
-                    match state {
-                        PartState::Past => {
-                            // The sweep lasts 1.6× the part duration: it keeps
-                            // finishing the last letters after the part ended.
-                            let edges = anim::sweep_edges(t, pstart_f, pend_f);
-                            if edges.0 < 1.0 {
-                                let b0 = ax0 + edges.0 * (ax1 - ax0);
-                                let b1 = ax0 + edges.1 * (ax1 - ax0);
-                                (1.0, Some((b0, b1)))
-                            } else {
-                                (1.0, None)
-                            }
-                        }
-                        PartState::Upcoming => (0.0, None),
-                        PartState::Active => {
-                            let edges = anim::sweep_edges(t, pstart_f, pend_f);
-                            let b0 = ax0 + edges.0 * (ax1 - ax0);
-                            let b1 = ax0 + edges.1 * (ax1 - ax0);
-                            (0.0, Some((b0, b1)))
-                        }
-                    }
-                };
-                let paint = match sweep {
-                    Some((b0, b1)) => Paint {
-                        a: a_unsung,
-                        b: b_sung,
-                        sweep: [b0, b1],
-                        use_sweep: true,
-                        blur: 0.0,
-                    },
-                    None => {
-                        let color = mix_rgba(a_unsung, b_sung, filled);
-                        Paint {
-                            a: color,
-                            b: color,
-                            sweep: [0.0, 0.0],
-                            use_sweep: false,
-                            blur: 0.0,
-                        }
-                    }
-                };
-                let (dx_em, sx) = anim::wobble(t, pstart_f);
-                let letter_count = part_letter_count.get(&(widx, pidx)).copied().unwrap_or(1);
-                let long_note = p_dur > anim::LONG_NOTE_MS;
-                let (wave_start, wave_dur) =
-                    anim::letter_wave_timing(pstart_f, p_dur, lidx, letter_count, zero_dur);
-                let (lift_em, swell) = anim::letter_wave(t, wave_start, wave_dur, long_note);
-                let tr = Transform {
-                    x_scale: sx,
-                    y_scale: swell,
-                    pivot_x: (wx0 + wx1) * 0.5,
-                    pivot_y: gy + gh,
-                    dx: dx_em * spec.font_px,
-                    lift_y: -lift_em * spec.font_px,
-                };
-                push_outline(&mut sets, raw, &e, tr, outline_paint);
-                if spec.draw_glow && !spec.is_bg {
-                    let gop = anim::glow_opacity(t, pstart_f, pend_f);
-                    if gop > 0.015 {
-                        let coverage = match sweep {
-                            Some((b0, b1)) => {
-                                let cx = gx + gw * 0.5;
-                                let span = (b1 - b0).max(1.0);
-                                ((cx - b0) / span).clamp(0.0, 1.0)
-                            }
-                            None => filled,
-                        };
-                        if coverage > 0.01 {
-                            let sigma = spec.font_px * anim::GLOW_RADIUS_EM * 0.5;
-                            if let Some(ge) = self.ensure_glow(&raw.cache_key, sigma) {
-                                let gp = Paint {
-                                    a: ctx.col(spec.sung, gop * coverage * alpha_mul),
-                                    b: ctx.col(spec.sung, gop * coverage * alpha_mul),
-                                    sweep: [0.0, 0.0],
-                                    use_sweep: false,
-                                    blur: 0.0,
-                                };
-                                sets.glows.push(quad(raw, &ge, gp, tr, (0.0, 0.0)));
-                            }
-                        }
-                    }
-                }
-                sets.regular.push(quad(raw, &e, paint, tr, (0.0, 0.0)));
-            }
+            emit_part_sweep_text(
+                scene,
+                ctx,
+                spec,
+                &shaped,
+                &entries,
+                outline_paint,
+                t,
+                lit_mul,
+            );
         }
 
+        // The whole line scales about the Better Lyrics transform-origin
+        // (`left center`, `right center` for RTL / agents v2 and v3,
+        // `center center` for agent v1000).
         if (spec.line_scale - 1.0).abs() > 0.0005 {
-            let cx = spec.x + shaped.width * 0.5;
-            let cy = spec.y + height * 0.5;
-            scale_quads(&mut sets.under, spec.line_scale, cx, cy);
-            scale_quads(&mut sets.glows, spec.line_scale, cx, cy);
-            scale_quads(&mut sets.regular, spec.line_scale, cx, cy);
+            let oy = spec.y + height * 0.5;
+            scale_glyphs(
+                &mut scene.glyphs[line_glyph_start..],
+                spec.line_scale,
+                spec.origin_x,
+                oy,
+            );
         }
-        sets.flush(&mut scene.glyphs);
         height
     }
 
@@ -1935,12 +1757,12 @@ impl SceneBuilder {
                         pal.accent,
                     );
                 }
-                self.note_active_line(doc_fp, None, t as f32);
+                self.note_active_line(doc_fp, None, t as f32, ctx.jump);
                 // Show the upcoming line dimmed underneath.
                 if let Some(next) = doc.lines.iter().find(|l| l.start_ms >= gap.end_ms) {
                     let size = base * 0.56;
                     let align = line_align(doc, next, true);
-                    let nh = self.measure_h(ctx, &next.text, size, 600, area.w);
+                    let nh = self.measure_h(ctx, &next.text, size, 700, area.w);
                     let y = area.y + area.h * 0.61;
                     let spec = self.line_spec(
                         ctx,
@@ -1975,12 +1797,12 @@ impl SceneBuilder {
             Some(page)
         };
         let Some(idx) = active_idx else {
-            self.note_active_line(doc_fp, None, t as f32);
+            self.note_active_line(doc_fp, None, t as f32, ctx.jump);
             // Before the first line: show it dimmed.
             let next = &doc.lines[0];
             let size = base * 0.7;
             let align = line_align(doc, next, true);
-            let hgt = self.measure_h(ctx, &next.text, size, 600, area.w);
+            let hgt = self.measure_h(ctx, &next.text, size, 700, area.w);
             let spec = self.line_spec(
                 ctx,
                 doc,
@@ -2006,7 +1828,7 @@ impl SceneBuilder {
         };
         let line = &doc.lines[idx];
         let next_line = doc.lines.get(idx + 1);
-        self.note_active_line(doc_fp, Some(idx), t as f32);
+        self.note_active_line(doc_fp, Some(idx), t as f32, ctx.jump);
 
         let active_size = base;
         let next_size = base * 0.60;
@@ -2055,6 +1877,7 @@ impl SceneBuilder {
             blur: 0.0,
             t_ms: t,
             line_scale: 1.0,
+            origin_x: line_origin_x(align, area.x, area.w, line.agent.as_deref()),
             draw_glow: synced,
             exit_fade: 0.0,
         };
@@ -2129,7 +1952,7 @@ impl SceneBuilder {
         &self,
         ctx: &Ctx<'_, '_>,
         _doc: &LyricsDoc,
-        _line: &'a LyricLine,
+        line: &'a LyricLine,
         text: &'a str,
         words: &'a [LyricWord],
         line_start: u64,
@@ -2147,7 +1970,11 @@ impl SceneBuilder {
         t_ms: u64,
     ) -> LineSpec<'a> {
         let pal = *ctx.palette;
-        let _ = (_doc, _line);
+        let _ = _doc;
+        // `lyrics.css`: transform-origin is `left center` by default,
+        // `right center` for RTL lines and agents v2/v3, `center center` for
+        // agent v1000.
+        let origin_x = line_origin_x(align, x, max_w, line.agent.as_deref());
         LineSpec {
             text,
             words,
@@ -2156,7 +1983,7 @@ impl SceneBuilder {
             y,
             max_w,
             font_px,
-            weight: 600,
+            weight: 700,
             align,
             active,
             synced,
@@ -2168,6 +1995,7 @@ impl SceneBuilder {
             blur,
             t_ms,
             line_scale,
+            origin_x,
             draw_glow: active,
             exit_fade: 0.0,
         }
@@ -2190,7 +2018,7 @@ impl SceneBuilder {
             RowKind::Gap => font_px * 1.1,
             RowKind::Lyric => {
                 let line = &doc.lines[row.line_idx];
-                let mut hh = self.measure_h(ctx, &line.text, font_px, 600, max_w);
+                let mut hh = self.measure_h(ctx, &line.text, font_px, 700, max_w);
                 if !line.background.is_empty() && !line.bg_text.is_empty() {
                     hh += self.measure_h(ctx, &line.bg_text, font_px * 0.62, 500, max_w)
                         - font_px * 0.10;
@@ -2349,10 +2177,11 @@ impl SceneBuilder {
         );
     }
 
-    /// Better Lyrics scrolling: each row glides from its previous position
-    /// to its new one with the theme's line-dependent duration and
-    /// `cubic-bezier(0.86, 0, 0.2, 1)`; the focus look follows the visual
-    /// distance from the lead line.
+    /// Better Lyrics scrolling: lookahead focus, grouped scroll target,
+    /// additive per-row motion curves with side-dependent durations, and
+    /// interruptible opacity / blur / scale transitions. A seek snaps the
+    /// state; pause freezes it because every curve is evaluated at the lyric
+    /// time.
     #[allow(clippy::too_many_arguments)]
     fn draw_scrolling_blyrics(
         &mut self,
@@ -2371,119 +2200,273 @@ impl SceneBuilder {
             return;
         }
         let t = t_ms as f32;
+        let reduced = ctx.reduced_motion;
         let fp = doc_fingerprint(doc, rows.len());
-        if !self.scroll.initialized || self.scroll.fingerprint != fp {
+        let n = rows.len();
+        let reset = !self.scroll.initialized || self.scroll.fingerprint != fp;
+        if reset {
             self.scroll = ScrollState {
                 fingerprint: fp,
-                active: None,
-                prev: None,
-                anim_start: t,
-                last_ms: t,
                 initialized: true,
+                last_ms: t,
+                center: None,
+                scale_active: None,
+                focus: None,
+                committed_lead: None,
+                committed_top: 0.0,
+                curves: (0..n).map(|_| ScrollCurves::new()).collect(),
+                effects: vec![FocusTrans::default(); n],
+                targets: vec![
+                    FocusLook {
+                        opacity: 1.0,
+                        blur_px: 0.0,
+                        scale: anim::BL_REST_SCALE,
+                    };
+                    n
+                ],
             };
         }
-        if active_row != self.scroll.active {
-            let smooth = match (self.scroll.active, active_row) {
-                (Some(p), Some(a)) => {
-                    t >= self.scroll.last_ms - 30.0
-                        && (t - self.scroll.last_ms) < 900.0
-                        && (a as i32 - p as i32).abs() <= 3
+        self.scroll.curves.resize_with(n, ScrollCurves::new);
+        self.scroll.effects.resize_with(n, FocusTrans::default);
+        self.scroll.targets.resize(
+            n,
+            FocusLook {
+                opacity: 1.0,
+                blur_px: 0.0,
+                scale: anim::BL_REST_SCALE,
+            },
+        );
+
+        let center_idx = active_row.unwrap_or(0).min(n - 1);
+        let window = 7usize;
+        // Layout positions of the window rows, relative to `center_idx`.
+        let to_tops = self.rel_tops(ctx, doc, rows, font_px, area.w, center_idx, window);
+
+        // Row timings for the scroll model (top/height only inside the window;
+        // rows outside get an out-of-view sentinel).
+        let mut timings: Vec<LineTiming> = (0..n)
+            .map(|i| {
+                let start = rows[i].start_ms as f32;
+                let end = if let Some(next) = rows.get(i + 1) {
+                    (next.start_ms as f32).max(start + 1.0)
+                } else {
+                    match rows[i].kind {
+                        RowKind::Lyric => {
+                            let line = &doc.lines[rows[i].line_idx];
+                            line.end_ms.max(rows[i].start_ms + 1) as f32
+                        }
+                        RowKind::Gap => start + 60_000.0,
+                    }
+                };
+                LineTiming {
+                    start_ms: start,
+                    duration_ms: (end - start).max(1.0),
+                    top: -1.0e9,
+                    height: 0.0,
                 }
-                _ => false,
-            };
-            self.scroll.prev = if smooth { self.scroll.active } else { None };
-            self.scroll.active = active_row;
-            self.scroll.anim_start = t;
+            })
+            .collect();
+
+        // Re-centre the coordinate system of the committed scroll position.
+        let mut snap = reset || ctx.jump;
+        if self.scroll.center != Some(center_idx) {
+            if let Some(old_center) = self.scroll.center {
+                if !snap {
+                    let old_tops =
+                        self.rel_tops(ctx, doc, rows, font_px, area.w, old_center, window);
+                    if let Some((_, off)) = old_tops.iter().find(|(i, _)| *i == center_idx) {
+                        self.scroll.committed_top -= *off;
+                    } else {
+                        snap = true;
+                    }
+                }
+            }
+            self.scroll.center = Some(center_idx);
         }
+        // The DOM engine measures each line box as max(offsetHeight,
+        // scrollHeight). The highlight overlay overflows below the text by
+        // 0.25em, so a single-line box at 48 px is 96 px (64 px text + 0.42em
+        // line padding + 0.25em overlay) and a wrapped box is text + 0.67em.
+        // The scroll model uses that box height; the draw layout keeps the
+        // text height and the 0.42em gap separately.
+        let box_extra = font_px * (0.42 + 0.25);
+        for (i, top) in &to_tops {
+            let rh = self.row_height(ctx, doc, &rows[*i], font_px, area.w);
+            timings[*i].top = *top;
+            timings[*i].height = rh + box_extra;
+        }
+
+        // Focus follows the DOM engine: `.blyrics--active` lines come from
+        // `focusLines(engine, scrollTimeS, earlyScrollConsiderS)` at
+        // `scroll time = lyric time + 0.5 s` with a 0.54 s lookahead, so the
+        // focus moves to a line 1.04 s before it starts. The host focus look
+        // (opacity, blur) is anchored on the first focused row, matching the
+        // reference host; the line scale and the highlight stay on the row
+        // actually being sung.
+        let scroll_time = t + anim::SCROLL_TIMING_OFFSET_MS;
+        let focused = anim::focused_lines(&timings, scroll_time, anim::EARLY_SCROLL_CONSIDER_MS);
+        let focus_idx = focused.first().copied();
+        let active_changed = self.scroll.scale_active != active_row;
+        let focus_changed = self.scroll.focus != focus_idx;
+        let target_look = |i: usize| -> FocusLook {
+            let is_active = active_row == Some(i);
+            let mut look = match focus_idx {
+                Some(f) => ctx.focus.look(i as f32 - f as f32, font_px),
+                None => FocusLook {
+                    opacity: 1.0,
+                    blur_px: 0.0,
+                    scale: anim::BL_REST_SCALE,
+                },
+            };
+            // Reduced motion flattens the line scale: `--blyrics-scale: 1`.
+            look.scale = if reduced {
+                1.0
+            } else {
+                anim::line_scale_target(is_active)
+            };
+            look
+        };
+        if reset || snap || active_changed || focus_changed {
+            for i in 0..n {
+                let look = target_look(i);
+                self.scroll.targets[i] = look;
+                if reset || snap {
+                    self.scroll.effects[i] = FocusTrans::snap(look);
+                } else {
+                    self.scroll.effects[i].retarget(look, t);
+                }
+            }
+        }
+
+        // Autoscroll: like `reachedUncommittedLine` in `tick.ts`, a new lead
+        // line commits its scroll target when the scroll clock reaches its
+        // start (0.5 s before the line starts), not when the line starts.
+        let lead = anim::followed_lines(&timings, &focused).last().copied();
+        let commit = reset
+            || snap
+            || lead.is_some_and(|l| {
+                scroll_time >= timings[l].start_ms && self.scroll.committed_lead != Some(l)
+            });
+        if commit {
+            if let Some(decision) = anim::compute_scroll_decision(
+                &timings,
+                area.h,
+                target_frac,
+                scroll_time,
+                anim::EARLY_SCROLL_CONSIDER_MS,
+                anim::LYRIC_ENDING_THRESHOLD_MS,
+            ) {
+                // `timings` are relative to the active row (its top is 0), but
+                // the DOM clamps scrollTop in layout coordinates: [0, scrollHeight -
+                // viewport]. Move the target to layout coordinates, clamp, then
+                // return to the active-row frame used by the draw pass.
+                let gap = font_px * 0.42;
+                let heights: Vec<f32> = rows
+                    .iter()
+                    .map(|r| self.row_height(ctx, doc, r, font_px, area.w))
+                    .collect();
+                let center_abs_top: f32 = heights[..center_idx].iter().map(|h| h + gap).sum();
+                let content_h: f32 = heights.iter().map(|h| h + gap).sum();
+                // The engine adds bottom padding so the last line can reach
+                // the target ratio (`computeScrollPadding`): the container is
+                // tall enough for its last line centre plus the space below
+                // the target, and at least fills the viewport.
+                let last_lyric = rows.iter().rposition(|r| r.kind == RowKind::Lyric);
+                let last_centre = match last_lyric {
+                    Some(li) => {
+                        let before: f32 = heights[..li].iter().map(|h| h + gap).sum();
+                        before + (heights[li] + box_extra) * 0.5
+                    }
+                    None => area.h,
+                };
+                let below_target = area.h * (1.0 - target_frac);
+                let padding_bottom = (last_centre + below_target - content_h)
+                    .max(area.h - content_h)
+                    .max(0.0)
+                    .ceil();
+                let max_scroll = (content_h + padding_bottom - area.h).max(0.0);
+                let target_abs = (decision.to_scroll_top + center_abs_top).clamp(0.0, max_scroll);
+                let target = target_abs - center_abs_top;
+                let delta = target - self.scroll.committed_top;
+                if reset || snap {
+                    for c in &mut self.scroll.curves {
+                        c.clear();
+                    }
+                    self.scroll.committed_top = target;
+                } else {
+                    if delta.abs() > anim::SCROLL_DEADBAND_PX {
+                        let plan = anim::plan_line_scroll(
+                            &timings,
+                            decision.lead,
+                            self.scroll.committed_top,
+                            target,
+                            area.h,
+                            anim::ScrollPlanOptions {
+                                differential_effects: !reduced,
+                                continues_engine_scroll: true,
+                                force_full_stagger: false,
+                            },
+                        );
+                        for p in plan {
+                            if let Some(c) = self.scroll.curves.get_mut(p.line_index) {
+                                c.add(t, delta, p.duration_ms, Easing::SCROLL_EASE);
+                            }
+                        }
+                    }
+                    self.scroll.committed_top = target;
+                }
+                self.scroll.committed_lead = Some(decision.lead);
+            }
+        }
+        self.scroll.scale_active = active_row;
+        self.scroll.focus = focus_idx;
         self.scroll.last_ms = t;
+        for c in &mut self.scroll.curves {
+            c.prune(t);
+        }
+
         let active_lyric = active_row
             .and_then(|i| rows.get(i))
             .filter(|r| r.kind == RowKind::Lyric)
             .map(|r| r.line_idx);
-        self.note_active_line(fp, active_lyric, t);
+        self.note_active_line(fp, active_lyric, t, ctx.jump || reset);
 
-        let center = active_row.unwrap_or(0).min(rows.len() - 1);
-        let gap = font_px * 0.42;
-        let window = 4usize;
-        let to_tops = self.rel_tops(ctx, doc, rows, font_px, area.w, center, window);
-        let prev_tops = self
-            .scroll
-            .prev
-            .map(|p| self.rel_tops(ctx, doc, rows, font_px, area.w, p, window));
-        let center_h = self.row_height(ctx, doc, &rows[center], font_px, area.w);
-        let unit = (center_h + gap).max(1.0);
-        let active_top = area.y + area.h * target_frac - center_h * 0.5;
-
-        let prev = self.scroll.prev;
-        let active_now = self.scroll.active;
-        let dir: i32 = match (prev, active_now) {
-            (Some(p), Some(a)) if p < a => 1,
-            (Some(p), Some(a)) if p > a => -1,
-            _ => 0,
-        };
-        // Compute positions of every visible row.
+        // Visual position: layout top - committed scroll + additive curves.
         let mut placed: Vec<(usize, f32)> = Vec::with_capacity(to_tops.len());
         for (i, rel) in &to_tops {
-            let y_to = active_top + rel;
-            let mut y = y_to;
-            if let (Some(_p), Some(a)) = (prev, active_now) {
-                let role = if *i == a {
-                    ScrollRole::Active
-                } else if (dir > 0 && *i < a) || (dir < 0 && *i > a) {
-                    ScrollRole::Above
-                } else {
-                    ScrollRole::Below
-                };
-                let dur = anim::scroll_duration_ms(role, (*i as f32 - a as f32).abs());
-                let progress = ((t - self.scroll.anim_start) / dur).clamp(0.0, 1.0);
-                let easing = Easing::SCROLL_EASE;
-                let y_from = prev_tops
-                    .as_ref()
-                    .and_then(|v| v.iter().find(|(j, _)| j == i).map(|(_, r)| active_top + r))
-                    .unwrap_or(y_to);
-                y = y_from + (y_to - y_from) * easing.eval(progress);
-            }
+            let curve = self
+                .scroll
+                .curves
+                .get(*i)
+                .map(|c| c.offset(t))
+                .unwrap_or(0.0);
+            let y = area.y + *rel - self.scroll.committed_top + curve;
             let rh = self.row_height(ctx, doc, &rows[*i], font_px, area.w);
             if y + rh < area.y - 4.0 || y > area.y + area.h + 4.0 {
                 continue;
             }
             placed.push((*i, y));
         }
-        let y_center = placed
-            .iter()
-            .find(|(i, _)| *i == center)
-            .map(|(_, y)| *y)
-            .unwrap_or(active_top);
 
         // Inactive rows first, then the active row on top.
         for pass_active in [false, true] {
             for (i, y) in &placed {
-                let is_active = Some(*i) == active_now && active_now.is_some();
+                let is_active = active_row == Some(*i);
                 if is_active != pass_active {
                     continue;
                 }
-                let mut look = if is_active {
-                    FocusLook {
-                        opacity: 1.0,
-                        blur_px: 0.0,
-                        scale: anim::BL_ACTIVE_SCALE,
-                    }
-                } else {
-                    let dist = (y - y_center) / unit;
-                    let mut l = ctx.focus.look(dist, font_px);
-                    l.opacity = focus_side_adjust(dist < 0.0, dist.abs(), l.opacity);
-                    l
-                };
-                // Better Lyrics `--blyrics-scale-transition-duration: 0.166s`:
-                // the newly active line grows from 0.95 to 1.0 while the line
-                // that stops being active shrinks back to 0.95.
-                if let (Some(p), Some(a)) = (prev, active_now) {
-                    if *i == a || *i == p {
-                        let progress = ((t - self.scroll.anim_start)
-                            / anim::BL_SCALE_TRANSITION_MS)
-                            .clamp(0.0, 1.0);
-                        look.scale = anim::bl_line_scale(*i == a, progress);
-                    }
+                let mut look =
+                    self.scroll
+                        .effects
+                        .get(*i)
+                        .map(|e| e.look(t))
+                        .unwrap_or(FocusLook {
+                            opacity: 1.0,
+                            blur_px: 0.0,
+                            scale: 1.0,
+                        });
+                if reduced {
+                    look.scale = 1.0;
                 }
                 self.draw_row(
                     scene,
@@ -2768,6 +2751,420 @@ impl SceneBuilder {
     }
 }
 
+/// Line-synced text: one word every 50 ms, each fading in over 330 ms `ease`
+/// with a glow of at least 1.2 s, a 1 s wobble and the 0.9 s letter wave.
+#[allow(clippy::too_many_arguments)]
+fn emit_line_synced_text(
+    scene: &mut Scene,
+    ctx: &Ctx<'_, '_>,
+    spec: &LineSpec<'_>,
+    shaped: &ShapedText,
+    entries: &[Option<AtlasEntry>],
+    outline: Option<(Paint, f32)>,
+    t: f32,
+    alpha_mul: f32,
+) {
+    let reduced = ctx.reduced_motion;
+    let spans = text_word_spans(spec.text);
+    let spans3: Vec<(usize, usize, usize)> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, (s, e))| (*s, *e, i))
+        .collect();
+    let glyph_word: Vec<Option<usize>> = shaped
+        .glyphs
+        .iter()
+        .map(|g| find_span(&spans3, g.start))
+        .collect();
+    let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
+    for (i, raw) in shaped.glyphs.iter().enumerate() {
+        let (Some(e), Some(widx)) = (entries[i], glyph_word[i]) else {
+            continue;
+        };
+        let x0 = (raw.x + e.left) as f32;
+        let x1 = x0 + e.w as f32;
+        let ent = word_ext
+            .entry((raw.run, widx))
+            .or_insert((f32::MAX, f32::MIN));
+        ent.0 = ent.0.min(x0);
+        ent.1 = ent.1.max(x1);
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut orphans = Vec::new();
+    for (i, w) in glyph_word.iter().enumerate() {
+        match w {
+            Some(widx) => groups.entry(*widx).or_default().push(i),
+            None => orphans.push(i),
+        }
+    }
+    let a_unsung = ctx.col(spec.unsung, 0.3 * alpha_mul);
+    let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
+    let line_start = spec.line_start as f32;
+    for (widx, indices) in groups {
+        let wstart = line_start + widx as f32 * anim::LINE_SYNCED_WORD_DELAY_MS;
+        let (dx_em, sx) = if reduced {
+            (0.0, 1.0)
+        } else {
+            anim::wobble(t, wstart)
+        };
+        let (lift_em, _) = if reduced {
+            (0.0, 1.0)
+        } else {
+            anim::letter_wave(t, wstart, anim::LETTER_WAVE_MS, false)
+        };
+        let filled = anim::fade_in(t, wstart);
+        let radius_px = anim::glow_radius_px(t, wstart, wstart, spec.font_px);
+        let glow =
+            spec.draw_glow && !spec.is_bg && t >= wstart && filled > 0.001 && radius_px > 0.08;
+        let sigma = (radius_px * 0.5).max(0.05);
+        let mut under = Vec::new();
+        let mut base = Vec::new();
+        let mut overlay = Vec::new();
+        let mut mask = Vec::new();
+        for &gi in &indices {
+            let raw = &shaped.glyphs[gi];
+            let Some(e) = entries[gi] else { continue };
+            let gx = (raw.x + e.left) as f32;
+            let gy = (raw.y - e.top) as f32;
+            let gw = e.w as f32;
+            let gh = e.h as f32;
+            let (wx0, wx1) = word_ext
+                .get(&(raw.run, widx))
+                .copied()
+                .unwrap_or((gx, gx + gw));
+            let tr = Transform {
+                x_scale: sx,
+                y_scale: 1.0,
+                pivot_x: (wx0 + wx1) * 0.5,
+                pivot_y: gy + gh,
+                dx: dx_em * spec.font_px,
+                lift_y: -lift_em * spec.font_px,
+            };
+            if let Some((op, dist)) = outline {
+                push_outline(&mut under, raw, &e, tr, op, dist);
+            }
+            base.push(quad(raw, &e, Paint::plain(a_unsung), tr, (0.0, 0.0)));
+            if filled > 0.001 {
+                if glow {
+                    let mp =
+                        Paint::mask(b_sung, [0.0, 1.0], [0.0, 1.0], false, false).faded(filled);
+                    mask.push(quad(raw, &e, mp, tr, (0.0, 0.0)));
+                }
+                let op = Paint::plain(b_sung).faded(filled);
+                overlay.push(quad(raw, &e, op, tr, (0.0, 0.0)));
+            }
+        }
+        scene.add_glyphs(under, GlyphEffect::Direct);
+        scene.add_glyphs(base, GlyphEffect::Direct);
+        if glow && !mask.is_empty() {
+            scene.add_glyphs(mask, GlyphEffect::Glow { sigma_px: sigma });
+        }
+        if filled > 0.001 {
+            scene.add_glyphs(overlay, GlyphEffect::Direct);
+        }
+    }
+    if !orphans.is_empty() {
+        let mut under = Vec::new();
+        let mut base = Vec::new();
+        for &gi in &orphans {
+            let raw = &shaped.glyphs[gi];
+            let Some(e) = entries[gi] else { continue };
+            if let Some((op, dist)) = outline {
+                push_outline(&mut under, raw, &e, Transform::IDENTITY, op, dist);
+            }
+            base.push(quad(
+                raw,
+                &e,
+                Paint::plain(a_unsung),
+                Transform::IDENTITY,
+                (0.0, 0.0),
+            ));
+        }
+        scene.add_glyphs(under, GlyphEffect::Direct);
+        scene.add_glyphs(base, GlyphEffect::Direct);
+    }
+}
+
+/// Word / syllable timed text: every timed part has the sweep highlight
+/// (`linear-gradient` mask moving from `-0.2..-0.1` to `1.4..1.5` in part
+/// widths over 1.6x its duration, starting 0.1x early), a glow over
+/// `max(1.2 s, 1.2x duration)` whose radius falls from `0.8rem` (`0.8/3 em`),
+/// a 1 s wobble and the staggered letter wave.
+#[allow(clippy::too_many_arguments)]
+fn emit_part_sweep_text(
+    scene: &mut Scene,
+    ctx: &Ctx<'_, '_>,
+    spec: &LineSpec<'_>,
+    shaped: &ShapedText,
+    entries: &[Option<AtlasEntry>],
+    outline: Option<(Paint, f32)>,
+    t: f32,
+    alpha_mul: f32,
+) {
+    let reduced = ctx.reduced_motion;
+    let spans = word_spans(spec.words);
+    if spans.is_empty() {
+        return;
+    }
+    let spans3: Vec<(usize, usize, usize)> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, (s, e))| (*s, *e, i))
+        .collect();
+    let first_start = spans.first().map(|s| s.0).unwrap_or(0);
+    type PartTiming = (usize, usize, (u64, u64));
+    let part_spans_all: Vec<Vec<PartTiming>> = spec
+        .words
+        .iter()
+        .map(|w| {
+            part_spans(w)
+                .into_iter()
+                .map(|(s, e, _, b, e2)| (s, e, (b, e2)))
+                .collect()
+        })
+        .collect();
+    let glyph_word: Vec<Option<usize>> = shaped
+        .glyphs
+        .iter()
+        .map(|g| find_span(&spans3, g.start.saturating_sub(first_start)))
+        .collect();
+    let mut glyph_part: Vec<Option<usize>> = vec![None; shaped.glyphs.len()];
+    let mut word_ext: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
+    let mut part_cells: HashMap<(usize, usize, usize), (f32, f32)> = HashMap::new();
+    let mut clusters: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (i, raw) in shaped.glyphs.iter().enumerate() {
+        let Some(e) = entries[i] else { continue };
+        let Some(widx) = glyph_word[i] else { continue };
+        let x0 = (raw.x + e.left) as f32;
+        let x1 = x0 + e.w as f32;
+        let ent = word_ext
+            .entry((raw.run, widx))
+            .or_insert((f32::MAX, f32::MIN));
+        ent.0 = ent.0.min(x0);
+        ent.1 = ent.1.max(x1);
+        let wstart = spans[widx].0;
+        let rel = raw.start.saturating_sub(wstart);
+        let Some(pidx) = find_span(&part_spans_all[widx], rel) else {
+            continue;
+        };
+        glyph_part[i] = Some(pidx);
+        let ent = part_cells
+            .entry((raw.run, widx, pidx))
+            .or_insert((f32::MAX, f32::MIN));
+        ent.0 = ent.0.min(x0);
+        ent.1 = ent.1.max(x1);
+        clusters.entry((widx, pidx)).or_default().push(raw.start);
+    }
+    for v in clusters.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    // Spread the glyph cells of a wrapped part over its word-span, and pick
+    // the pivot of its wobble and letter wave.
+    let mut cell_span: HashMap<(usize, usize, usize), [f32; 2]> = HashMap::new();
+    let keys: Vec<(usize, usize)> = clusters.keys().copied().collect();
+    for (widx, pidx) in keys {
+        let mut cells: Vec<(usize, f32, f32)> = part_cells
+            .iter()
+            .filter(|((_, w, p), _)| *w == widx && *p == pidx)
+            .map(|((run, _, _), (x0, x1))| (*run, *x0, *x1))
+            .collect();
+        cells.sort_by_key(|(run, _, _)| *run);
+        let total: f32 = cells
+            .iter()
+            .map(|(_, x0, x1)| (x1 - x0).max(0.0))
+            .sum::<f32>()
+            .max(1e-3);
+        let mut prefix = 0.0f32;
+        for (run, x0, x1) in &cells {
+            let width = (*x1 - *x0).max(0.0);
+            cell_span.insert((widx, pidx, *run), [prefix / total, width / total]);
+            prefix += width;
+        }
+    }
+    let mut groups: BTreeMap<(usize, usize), Vec<GlyphAnim>> = BTreeMap::new();
+    let mut orphans: Vec<usize> = Vec::new();
+    for (i, raw) in shaped.glyphs.iter().enumerate() {
+        let Some(e) = entries[i] else { continue };
+        let (Some(widx), Some(pidx)) = (glyph_word[i], glyph_part[i]) else {
+            orphans.push(i);
+            continue;
+        };
+        let w = &spec.words[widx];
+        let wstart = w.start_ms;
+        let wend = w.end_ms.max(wstart + 1);
+        let (pstart, pend) = part_spans_all[widx]
+            .get(pidx)
+            .map(|(_, _, (b, e2))| (*b, *e2))
+            .unwrap_or((wstart, wend));
+        let pstart_f = pstart as f32;
+        let pend_f = pend as f32;
+        let p_dur = (pend_f - pstart_f).max(0.0);
+        let zero = p_dur <= 0.0;
+        let cluster_list = clusters.get(&(widx, pidx));
+        let count = cluster_list.map(|v| v.len()).unwrap_or(1);
+        let letter = cluster_list
+            .and_then(|v| v.binary_search(&raw.start).ok())
+            .unwrap_or(0);
+        let (wave_start, wave_dur) = anim::letter_wave_timing(pstart_f, p_dur, letter, count, zero);
+        let long = !zero && p_dur > anim::LONG_NOTE_MS;
+        let (dx_em, sx) = if reduced {
+            (0.0, 1.0)
+        } else {
+            anim::wobble(t, pstart_f)
+        };
+        let (lift_em, swell) = if reduced {
+            (0.0, 1.0)
+        } else {
+            anim::letter_wave(t, wave_start, wave_dur, long)
+        };
+        let gx = (raw.x + e.left) as f32;
+        let gy = (raw.y - e.top) as f32;
+        let gw = e.w as f32;
+        let gh = e.h as f32;
+        // The engine animates each `.blyrics--letter` inline-block span
+        // (transform-origin center): the wave emphasis scales the letter on
+        // both axes around its own box center, and the word-group wobble
+        // scales it in X. Combining both around the glyph centre is the
+        // closest single transform; the 1.025 wobble width shift is tiny.
+        let tr = Transform {
+            x_scale: sx * swell,
+            y_scale: swell,
+            pivot_x: gx + gw * 0.5,
+            pivot_y: gy + gh * 0.5,
+            dx: dx_em * spec.font_px,
+            lift_y: -lift_em * spec.font_px,
+        };
+        let (x0, x1) = part_cells
+            .get(&(raw.run, widx, pidx))
+            .copied()
+            .unwrap_or((gx, gx + gw));
+        let span_cell = cell_span
+            .get(&(widx, pidx, raw.run))
+            .copied()
+            .unwrap_or([0.0, 1.0]);
+        let cw = (x1 - x0).max(1e-3);
+        let local_start = (gx - x0) / cw;
+        let local_width = gw / cw;
+        let span = [
+            span_cell[0] + local_start * span_cell[1],
+            (local_width * span_cell[1]).max(1e-4),
+        ];
+        groups
+            .entry((widx, pidx))
+            .or_default()
+            .push(GlyphAnim { index: i, tr, span });
+    }
+
+    let a_unsung = ctx.col(spec.unsung, 0.3 * alpha_mul);
+    let b_sung = ctx.col(spec.sung, 1.0 * alpha_mul);
+    let mut group_keys: Vec<(usize, usize)> = groups.keys().copied().collect();
+    group_keys.sort_unstable();
+    for (widx, pidx) in group_keys {
+        let glyphs = &groups[&(widx, pidx)];
+        let w = &spec.words[widx];
+        let rtl = is_rtl_text(&w.text);
+        let wstart = w.start_ms;
+        let wend = w.end_ms.max(wstart + 1);
+        let (pstart, pend) = part_spans_all[widx]
+            .get(pidx)
+            .map(|(_, _, (b, e2))| (*b, *e2))
+            .unwrap_or((wstart, wend));
+        let pstart_f = pstart as f32;
+        let pend_f = pend as f32;
+        let p_dur = (pend_f - pstart_f).max(0.0);
+        let zero = p_dur <= 0.0;
+        let edges_t = anim::sweep_edges(t, pstart_f, pend_f);
+        let edges = [edges_t.0, edges_t.1];
+        let fade = if zero {
+            anim::fade_in(t, pstart_f)
+        } else {
+            0.0
+        };
+        let (visible, use_sweep_overlay) = if zero {
+            (fade > 0.001, false)
+        } else if edges[1] <= 0.0 {
+            (false, true)
+        } else if edges[0] >= 1.0 {
+            (true, false)
+        } else {
+            (true, true)
+        };
+        let radius_px = anim::glow_radius_px(t, pstart_f, pend_f, spec.font_px);
+        let glow = spec.draw_glow
+            && !spec.is_bg
+            && t >= pstart_f
+            && radius_px > 0.08
+            && if zero { fade > 0.001 } else { edges[1] > 0.0 };
+        let sigma = (radius_px * 0.5).max(0.05);
+        let mut under = Vec::new();
+        let mut base = Vec::new();
+        let mut overlay = Vec::new();
+        let mut mask = Vec::new();
+        for ga in glyphs {
+            let raw = &shaped.glyphs[ga.index];
+            let Some(e) = entries[ga.index] else {
+                continue;
+            };
+            if let Some((op, dist)) = outline {
+                push_outline(&mut under, raw, &e, ga.tr, op, dist);
+            }
+            base.push(quad(raw, &e, Paint::plain(a_unsung), ga.tr, (0.0, 0.0)));
+            if !visible {
+                continue;
+            }
+            let (opaint, mpaint) = if use_sweep_overlay {
+                (
+                    Paint::sweep(b_sung, edges, ga.span, rtl),
+                    Paint::mask(b_sung, edges, ga.span, rtl, true),
+                )
+            } else if zero {
+                (
+                    Paint::plain(b_sung).faded(fade),
+                    Paint::mask(b_sung, [0.0, 1.0], ga.span, rtl, false).faded(fade),
+                )
+            } else {
+                (
+                    Paint::plain(b_sung),
+                    Paint::mask(b_sung, [0.0, 1.0], ga.span, rtl, false),
+                )
+            };
+            overlay.push(quad(raw, &e, opaint, ga.tr, (0.0, 0.0)));
+            if glow {
+                mask.push(quad(raw, &e, mpaint, ga.tr, (0.0, 0.0)));
+            }
+        }
+        scene.add_glyphs(under, GlyphEffect::Direct);
+        scene.add_glyphs(base, GlyphEffect::Direct);
+        if glow && !mask.is_empty() {
+            scene.add_glyphs(mask, GlyphEffect::Glow { sigma_px: sigma });
+        }
+        if visible {
+            scene.add_glyphs(overlay, GlyphEffect::Direct);
+        }
+    }
+    if !orphans.is_empty() {
+        let mut under = Vec::new();
+        let mut base = Vec::new();
+        for &gi in &orphans {
+            let raw = &shaped.glyphs[gi];
+            let Some(e) = entries[gi] else { continue };
+            if let Some((op, dist)) = outline {
+                push_outline(&mut under, raw, &e, Transform::IDENTITY, op, dist);
+            }
+            base.push(quad(
+                raw,
+                &e,
+                Paint::plain(a_unsung),
+                Transform::IDENTITY,
+                (0.0, 0.0),
+            ));
+        }
+        scene.add_glyphs(under, GlyphEffect::Direct);
+        scene.add_glyphs(base, GlyphEffect::Direct);
+    }
+}
+
 const OUTLINE_DIRS: [(f32, f32); 8] = [
     (1.0, 0.0),
     (-1.0, 0.0),
@@ -2799,10 +3196,26 @@ struct LineSpec<'a> {
     blur: f32,
     t_ms: u64,
     line_scale: f32,
+    /// Horizontal transform-origin of the line scale, in pixels.
+    origin_x: f32,
     draw_glow: bool,
     /// Remaining highlight (`1..0`) while the line fades out after leaving
     /// the active state; `0` for normal lines.
     exit_fade: f32,
+}
+
+/// Horizontal transform-origin of the line scale (`lyrics.css`): `left
+/// center` by default, `right center` for RTL lines and agents v2/v3,
+/// `center center` for agent v1000.
+fn line_origin_x(align: Align, x: f32, max_w: f32, agent: Option<&str>) -> f32 {
+    match agent {
+        Some("v1000") => x + max_w * 0.5,
+        Some("v2") | Some("v3") => x + max_w,
+        _ => match align {
+            Align::Right => x + max_w,
+            _ => x,
+        },
+    }
 }
 
 fn line_align(doc: &LyricsDoc, line: &LyricLine, single_center: bool) -> Align {
@@ -2880,18 +3293,303 @@ mod tests {
     }
 
     #[test]
-    fn gaussian_blur_spreads_and_keeps_mass() {
-        let mut plane = vec![0.0f32; 25];
-        plane[12] = 1.0;
-        let out = gaussian_blur(&plane, 5, 5, 1.0);
-        let sum_in: f32 = plane.iter().sum();
-        let sum_out: f32 = out.iter().sum();
-        assert!((sum_in - sum_out).abs() < 0.05, "sum={sum_out}");
-        assert!(out[12] < 1.0 && out[12] > 0.1, "center={}", out[12]);
-        // Symmetric in both directions.
-        assert!((out[11] - out[13]).abs() < 1e-4);
-        assert!((out[7] - out[17]).abs() < 1e-4);
-        assert!(out[11] > out[6]);
+    fn sweep_overlay_uses_a_part_local_gradient_mask() {
+        let doc = synced_doc();
+        let mut req = frame(Style::Scroll);
+        req.lyrics = Some(&doc);
+        req.time_ms = 0;
+        let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+        // First line: "Hello" 1000-1500, "world" 1500-2200. At t=1500 the
+        // first word is past its sweep (fully lit), the second starts.
+        req.time_ms = 1560;
+        let scene = builder.build(&req, 760, 440).unwrap();
+        let swept: Vec<&GlyphDraw> = scene
+            .glyphs
+            .iter()
+            .filter(|g| g.use_sweep && !g.mask)
+            .collect();
+        assert!(!swept.is_empty(), "a sweep overlay must be drawn");
+        let (e0, e1) = overlayrics_core::anim::sweep_edges(1560.0, 1500.0, 2200.0);
+        for g in &swept {
+            assert!(
+                (g.sweep[0] - e0).abs() < 1e-4 && (g.sweep[1] - e1).abs() < 1e-4,
+                "edges {:?}",
+                g.sweep
+            );
+            // The glyph span stays inside the timed part.
+            assert!(
+                g.word[0] >= -0.01 && g.word[0] + g.word[1] <= 1.01,
+                "word span {:?}",
+                g.word
+            );
+            assert!(g.word[1] > 0.0);
+        }
+        // Sweep colours are the sung colour (white), not the dimmed base.
+        assert!(swept.iter().all(|g| g.color_b[3] > 0.5));
+    }
+
+    #[test]
+    fn glow_is_a_separate_gpu_blur_layer_and_follows_the_word() {
+        let mut doc = synced_doc();
+        doc.lines[0].words = vec![word("Hello", 1000, 1500), word("world", 1500, 2200)];
+        doc.lines[0].background = Vec::new();
+        doc.lines[0].bg_text = String::new();
+        doc.refresh_derived();
+        let mut req = frame(Style::Scroll);
+        req.lyrics = Some(&doc);
+        let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+        req.time_ms = 1100;
+        let scene = builder.build(&req, 760, 440).unwrap();
+        let glows: Vec<&GlyphBatch> = scene
+            .batches
+            .iter()
+            .filter(|b| matches!(b.effect, GlyphEffect::Glow { .. }))
+            .collect();
+        assert!(!glows.is_empty(), "an active word must emit a glow layer");
+        let sigma = match glows[0].effect {
+            GlyphEffect::Glow { sigma_px } => sigma_px,
+            _ => unreachable!(),
+        };
+        // Radius starts at 0.8rem = 0.8/3 em, CSS drop-shadow blur radius is
+        // two standard deviations (sigma = radius / 2).
+        let radius_px = 44.0 * 0.8 / 3.0;
+        assert!(
+            sigma > radius_px * 0.4 && sigma <= radius_px * 0.5 + 1e-3,
+            "sigma={sigma}"
+        );
+        // The glow source glyphs are mask glyphs with white coverage.
+        for b in &glows {
+            assert!(b.end > b.start);
+            for g in &scene.glyphs[b.start as usize..b.end as usize] {
+                assert!(g.mask);
+                assert_eq!(g.color_b[0], 1.0);
+                assert!(g.color_b[3] > 0.0);
+            }
+        }
+        // After the glow duration of the second word (max(1.2 s, 1.2 x 0.7 s)
+        // from 1500 ms, i.e. until 2700 ms) the layer is gone.
+        req.time_ms = 2800;
+        let scene = builder.build(&req, 760, 440).unwrap();
+        assert!(!scene
+            .batches
+            .iter()
+            .any(|b| matches!(b.effect, GlyphEffect::Glow { .. })));
+    }
+
+    #[test]
+    fn line_synced_text_fades_in_with_a_glow_layer() {
+        let mut doc = synced_doc();
+        for line in &mut doc.lines {
+            for w in &mut line.words {
+                w.parts.clear();
+            }
+        }
+        doc.sync = SyncLevel::Line;
+        let mut req = frame(Style::Scroll);
+        req.lyrics = Some(&doc);
+        let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+        req.time_ms = 1030;
+        let scene = builder.build(&req, 760, 440).unwrap();
+        // Overlay glyphs are plain (no sweep) and carry a partial fade alpha.
+        let faded: Vec<&GlyphDraw> = scene
+            .glyphs
+            .iter()
+            .filter(|g| !g.use_sweep && !g.mask && g.color_a[3] > 0.0 && g.color_a[3] < 0.75)
+            .collect();
+        assert!(!faded.is_empty(), "line-synced word must fade in");
+        assert!(scene.glyphs.iter().all(|g| !g.use_sweep));
+        // The halo uses a GPU glow layer of at least 1.2 s.
+        assert!(scene
+            .batches
+            .iter()
+            .any(|b| matches!(b.effect, GlyphEffect::Glow { sigma_px } if sigma_px > 1.0)));
+    }
+
+    #[test]
+    fn batches_cover_every_glyph_in_order() {
+        let doc = synced_doc();
+        for style in [Style::Karaoke, Style::Scroll, Style::Panel] {
+            let mut req = frame(style);
+            req.lyrics = Some(&doc);
+            let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+            for t in [1100u64, 1600, 3000, 4200] {
+                req.time_ms = t;
+                let scene = builder.build(&req, 760, 440).unwrap();
+                let mut cursor = 0u32;
+                for b in &scene.batches {
+                    assert_eq!(b.start, cursor, "gap or overlap in batches for {style:?}");
+                    assert!(b.end > b.start);
+                    cursor = b.end;
+                }
+                assert_eq!(
+                    cursor as usize,
+                    scene.glyphs.len(),
+                    "uncovered glyphs for {style:?}"
+                );
+                // Blur and glow layers only wrap real ranges.
+                for b in &scene.batches {
+                    match b.effect {
+                        GlyphEffect::FocusBlur { sigma_px } | GlyphEffect::Glow { sigma_px } => {
+                            assert!(sigma_px > 0.0);
+                        }
+                        GlyphEffect::Direct => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_motion_flattens_scale_and_keeps_swipe_and_glow() {
+        let doc = synced_doc();
+        let mut req = frame(Style::Scroll);
+        req.lyrics = Some(&doc);
+        req.reduced_motion = true;
+        let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+        for t in (0..=7000u64).step_by(60) {
+            req.time_ms = t;
+            let scene = builder.build(&req, 760, 440).unwrap();
+            // No focus transition ever targets a scale below 1.
+            for target in &builder.scroll.targets {
+                assert_eq!(target.scale, 1.0, "reduced motion keeps scale at 1");
+            }
+            for fx in &builder.scroll.effects {
+                assert!((fx.look(t as f32).scale - 1.0).abs() < 1e-4);
+            }
+            let _ = scene.glyphs.len();
+        }
+        // Word-level sweep and glow still happen at t=1100.
+        req.time_ms = 1100;
+        let scene = builder.build(&req, 760, 440).unwrap();
+        assert!(scene.glyphs.iter().any(|g| g.use_sweep && !g.mask));
+        assert!(scene
+            .batches
+            .iter()
+            .any(|b| matches!(b.effect, GlyphEffect::Glow { .. })));
+        // Without reduced motion, non-active rows target scale 0.95.
+        let mut normal = frame(Style::Scroll);
+        normal.lyrics = Some(&doc);
+        let mut b2 = SceneBuilder::new(crate::ATLAS_SIZE);
+        normal.time_ms = 1100;
+        b2.build(&normal, 760, 440).unwrap();
+        assert!(b2
+            .scroll
+            .targets
+            .iter()
+            .any(|t| (t.scale - 0.95).abs() < 1e-4));
+    }
+
+    #[test]
+    fn scroll_state_animates_line_changes_and_snaps_on_seek() {
+        let mut doc = synced_doc();
+        // Three 1.5 s lines so the committed scroll moves at each change.
+        doc.lines[0].start_ms = 1000;
+        doc.lines[0].end_ms = 2500;
+        doc.lines[1].start_ms = 2500;
+        doc.lines[1].end_ms = 4000;
+        let mut third = doc.lines[1].clone();
+        third.start_ms = 4000;
+        third.end_ms = 5500;
+        third.text = "Third line".into();
+        third.words = vec![word("Third", 4000, 4700), word("line", 4700, 5500)];
+        doc.lines.push(third);
+        for (i, line) in doc.lines.iter_mut().enumerate() {
+            for w in &mut line.words {
+                let st = line.start_ms + (i as u64) * 300;
+                w.start_ms = st;
+                w.end_ms = st + 700;
+                for p in &mut w.parts {
+                    p.start_ms = st;
+                    p.end_ms = st + 700;
+                }
+            }
+        }
+        doc.refresh_derived();
+        let mut req = frame(Style::Scroll);
+        req.lyrics = Some(&doc);
+        let mut builder = SceneBuilder::new(crate::ATLAS_SIZE);
+        // Run at 30 ms steps through the first line change: the scroll
+        // commits 0.5 s before the line starts (at 2000 ms) and animates.
+        let mut saw_running = false;
+        let mut last_committed = 0.0f32;
+        for t in (0..=2900u64).step_by(30) {
+            req.time_ms = t;
+            builder.build(&req, 760, 440).unwrap();
+            if t <= 1950 {
+                last_committed = builder.scroll.committed_top;
+            }
+            let tf = t as f32;
+            if builder.scroll.curves.iter().any(|c| c.is_running(tf)) {
+                saw_running = true;
+            }
+        }
+        assert!(
+            saw_running,
+            "a row change must start additive motion curves"
+        );
+        assert_ne!(
+            builder.scroll.committed_top, last_committed,
+            "target must move to the next group"
+        );
+        // Seeking backwards snaps: curves are cleared and the committed scroll
+        // matches the target for the new time immediately.
+        req.time_ms = 1000;
+        builder.build(&req, 760, 440).unwrap();
+        assert!(builder.scroll.curves.iter().all(|c| c.is_empty()));
+        // A forward jump larger than 0.5 s also snaps.
+        req.time_ms = 5200;
+        builder.build(&req, 760, 440).unwrap();
+        assert!(builder.scroll.curves.iter().all(|c| c.is_empty()));
+    }
+
+    #[test]
+    fn focus_transitions_are_interruptible_and_origin_follows_agents() {
+        let look_a = FocusLook {
+            opacity: 1.0,
+            blur_px: 0.0,
+            scale: 1.0,
+        };
+        let look_b = FocusLook {
+            opacity: 0.9,
+            blur_px: 0.0,
+            scale: 0.95,
+        };
+        let look_c = FocusLook {
+            opacity: 0.73,
+            blur_px: 0.5,
+            scale: 0.95,
+        };
+        let mut tr = FocusTrans::snap(look_a);
+        tr.retarget(look_b, 0.0);
+        let mid = tr.look(83.0);
+        assert!(mid.scale < 1.0 && mid.scale > 0.95 && mid.opacity < 1.0 && mid.opacity > 0.9);
+        // Interrupt halfway: no jump, then settle on the new target.
+        tr.retarget(look_c, 83.0);
+        let after = tr.look(83.0);
+        assert!(
+            (after.opacity - mid.opacity).abs() < 1e-3,
+            "no jump on interruption"
+        );
+        assert!((after.scale - mid.scale).abs() < 1e-3);
+        let settled = tr.look(83.0 + 400.0);
+        assert!((settled.opacity - 0.73).abs() < 1e-4);
+        assert!((settled.blur_px - 0.5).abs() < 1e-4);
+        assert!((settled.scale - 0.95).abs() < 1e-4);
+        // The interior opacity changed continuously from `mid` to 0.73.
+        assert!(tr.look(400.0).blur_px > 0.0);
+        // Transform origins: left by default, right for v2/v3/right-aligned,
+        // center for v1000.
+        assert_eq!(line_origin_x(Align::Left, 10.0, 200.0, None), 10.0);
+        assert_eq!(line_origin_x(Align::Center, 10.0, 200.0, None), 10.0);
+        assert_eq!(line_origin_x(Align::Right, 10.0, 200.0, None), 210.0);
+        assert_eq!(line_origin_x(Align::Left, 10.0, 200.0, Some("v2")), 210.0);
+        assert_eq!(line_origin_x(Align::Left, 10.0, 200.0, Some("v3")), 210.0);
+        assert_eq!(
+            line_origin_x(Align::Left, 10.0, 200.0, Some("v1000")),
+            110.0
+        );
+        assert!(is_rtl_text("שלום"));
+        assert!(!is_rtl_text("Hello"));
     }
 
     #[test]

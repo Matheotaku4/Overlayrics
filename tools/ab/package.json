@@ -1,0 +1,9 @@
+{
+  "name": "overlayrics-ab",
+  "private": true,
+  "type": "module",
+  "description": "A/B harness: pinned Better Lyrics DOM engine (@braccato/core 1.22.0) in headless Chrome vs overlayrics offscreen render",
+  "dependencies": {
+    "@braccato/core": "1.22.0"
+  }
+}

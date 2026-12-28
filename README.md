@@ -6,7 +6,7 @@ Paroles synchronisées en surimpression pour **KDE Plasma 6 (Wayland)**. Overlay
 
 Application **100 % Rust native** : pas d'Electron, pas de Tauri, pas de webview. Le rendu passe par `wgpu` et `cosmic-text`, la surface par `wlr-layer-shell`, les médias par D-Bus (`zbus`), le tray par StatusNotifierItem (`ksni`) et les réglages par `egui`/`eframe` dans un processus séparé.
 
-Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE).
+Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE). Notes de version 0.6.0 : [docs/RELEASE_NOTES_v0.6.0.md](docs/RELEASE_NOTES_v0.6.0.md).
 
 ---
 
@@ -39,12 +39,14 @@ Ces images sont des illustrations créées pour le README (maquettes), pas des c
   - **Karaoké** : 1 à 2 lignes, discret.
   - **Défilement** : 3 à 5 lignes qui défilent avec transitions fluides.
   - **Panneau latéral** : pochette, titre, artiste et paroles.
-- **Animation des paroles : Better Lyrics** (seul moteur, aligné sur le thème par défaut de Better Lyrics 3.2.0.3). Le texte est toujours blanc, sans extraction de couleur automatique :
-  - balayage progressif par mot avec un bord doux (10 % de la transition avant et après), halo bref (50 % d'opacité, au moins 1,2 s) sur les mots tenus, grossissement des notes longues (au moins 1,5 s, × 1,11) ;
-  - vague de lettres en cascade sur les mots tenus (soulèvement de 5 % puis retombée à 2 %, léger grossissement), oscillation du mot actif (× 1,025 en largeur, translation de 5 %) ;
-  - ligne active à l'échelle 1,0, lignes inactives à 0,95 (transition `ease` de 166 ms au changement de ligne : la nouvelle ligne active grandit de 0,95 à 1,0, l'ancienne revient à 0,95) ; lignes voisines à 90 / 73 / 48 / 25 % d'opacité, flou 0 / 0,4 / 1 px (à l'échelle de la taille de police) ; pour les lignes déjà chantées, l'opacité est remplacée par 0,78 (à une ligne) puis 0,45 (à deux lignes) ;
-  - fondu d'entrée de 330 ms, fondu de sortie de 500 ms ; défilement chronométré avec la courbe `cubic-bezier(0.86, 0, 0.2, 1)` (825 ms pour la ligne active, 750 ms + 20 ms par ligne au-dessus, formule logarithmique en dessous), ligne active placée à 37 % de la hauteur en Défilement et 40 % en Panneau latéral ;
-  - paroles synchronisées par ligne : la ligne se révèle mot par mot (un mot toutes les 50 ms), chacun en fondu sur 330 ms avec halo, courte oscillation et vague de lettres ;
+- **Animation des paroles : moteur DOM Better Lyrics** (portage fidèle en Rust pur du moteur DOM/WAAPI `@braccato/core` 1.22.0 et du thème par défaut de Better Lyrics 3.2.0.3 ; constantes, formules et sources épinglées dans [docs/ANIMATION_REFERENCE.md](docs/ANIMATION_REFERENCE.md), mesures A/B dans [docs/AB_REPORT.md](docs/AB_REPORT.md)). Le texte est toujours blanc, sans extraction de couleur automatique :
+  - balayage progressif par mot en masque glissant (easing linéaire ; bord avant −0,2 → 1,4 et bord arrière −0,1 → 1,5 en largeurs de mot, soit un bord doux de 10 % ; départ 10 % avant le mot et durée 1,6 × celle du mot) ; halo `drop-shadow` blanc à 50 % d'opacité sur `max(1,2 s, 1,2 × durée du mot)` (`ease`), rayon de 0,8rem à zéro sur une police de 3rem (0,8/3 em) ;
+  - vague de lettres en cascade sur chaque mot : soulèvement `translateY(-0,06em)` au pic à 40 %, retombée à `translateY(-0,05em)`, durée 0,9 s, `ease-in-out`, maintenu jusqu'à la fin du mot ; une note longue (plus de 1,5 s) ajoute une emphase `scale(1.08)` sur les deux axes de chaque lettre ; oscillation du mot actif `scaleX(1.025)` + `translateX(0.05em)` (pic à 12,5 %, retour à 75 %, 1 s, easings `ease` / `ease-in-out` / `ease-out`) ;
+  - ligne active à l'échelle 1, ligne au repos à 0,95 (transition `ease` de 166 ms : la ligne qui commence grandit de 0,95 à 1, l'ancienne revient à 0,95 quand la suivante commence) ; origine `left center` (à droite pour RTL et agents v2/v3, au centre pour v1000) ;
+  - focus des lignes voisines (listes du thème MaterialPulse) : opacité 1 / 0,9 / 0,73 / 0,48 / 0,25 (0,78 / 0,45 / 0,21 pour les lignes déjà chantées), flou 0 / 0 / 0 / 0,4 / 1 px à 40 px de police (plafonné à 6,25 px) ; la classe de focus suit `focusLines` du moteur (0,5 s de décalage de scroll et 0,54 s d'avance) et les transitions d'opacité et de flou durent 360 ms `ease-in-out` ; l'opacité multiplie toute la ligne, halo et surlignage compris ; au repos, le texte est blanc à 30 % d'opacité ;
+  - surlignage : fondu d'entrée de 330 ms `ease`, fondu de sortie de 500 ms `ease` ; paroles synchronisées par ligne : un mot toutes les 50 ms, chacun en fondu sur 330 ms avec halo, oscillation et vague de lettres ;
+  - défilement à courbes additives par ligne (jamais une translation globale) : durée 750 + ln(2)·80 + 20 ≈ 825 ms pour la ligne active, 750 + min(i, 6)·20 ms pour les lignes au-dessus, 750 + ln(i + 2)·80 + (i + 1)·20 ms en dessous, courbe `cubic-bezier(0.86, 0, 0.2, 1)` puis `linear` en fin, écartement `min(1, pas / distance)` ; cible calculée à l'horloge de scroll (temps + 0,5 s, lookahead 0,54 s, seuil de fin de ligne 0,5 s, deadband 2 px, préparation 120 ms), engagée 0,5 s avant le début de la ligne, ligne d'ancre placée à 37 % de la hauteur en Défilement et 40 % en Panneau latéral, marge basse calculée comme le moteur pour que la dernière ligne atteigne la cible ;
+  - mouvement réduit : `OVERLAYRICKS_REDUCED_MOTION=1` (ou `0` pour forcer) sinon `[KDE] AnimationDurationFactor <= 0` dans `~/.config/kdeglobals` coupe l'échelle des lignes, l'oscillation, la vague de lettres et les points instrumentaux ; balayage, halo, fondus et défilement restent actifs ;
 - **Préréglages** (onglet **Apparence**, `overlayrics preset`, appliqués immédiatement et enregistrés) :
   - **Par défaut** : `better_lyrics` — **Better Lyrics (par défaut)** : texte blanc, 44 px, interligne 1,25, opacité 97 %, fond translucide à 42 %, coins arrondis 22 px, contour 1,5 px ; c'est le réglage d'usine ;
   - **Taille** : `size_small` Petit (30 px), `size_normal` Normal (44 px), `size_large` Grand (60 px) ;
@@ -94,17 +96,17 @@ sudo install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop /usr/sha
 
 ### Paquet de release
 
-Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.5.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.6.0`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
 
 ```bash
-git tag v0.5.0 && git push origin v0.5.0   # déclenche la release
+git tag v0.6.0 && git push origin v0.6.0   # déclenche la release
 ```
 
-Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.5.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
+Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.6.0`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
 
 ```bash
-tar -xzf overlayrics-v0.5.0-x86_64-linux.tar.gz
-cd overlayrics-v0.5.0-x86_64-linux
+tar -xzf overlayrics-v0.6.0-x86_64-linux.tar.gz
+cd overlayrics-v0.6.0-x86_64-linux
 install -Dm755 overlayrics ~/.local/bin/overlayrics
 install -Dm644 io.github.matheotaku4.Overlayrics.desktop ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
 ```
@@ -351,7 +353,7 @@ crates/
 ```
 
 ```bash
-cargo test --workspace                          # 89 tests cœur + 26 tests application + 12 tests rendu
+cargo test --workspace                          # 109 tests cœur + 18 tests rendu + 26 tests application
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo run -p overlayrics -- --help
@@ -361,17 +363,19 @@ Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exécute le f
 
 ### État des vérifications
 
-Le développement a été réalisé dans une machine virtuelle **sans compositeur Wayland, sans GPU/Vulkan/EGL, sans bus D-Bus de session et sans polices système**. Ce qui a été réellement vérifié :
+Le développement a été réalisé dans une machine virtuelle **sans compositeur Wayland, sans GPU matériel (seul Mesa llvmpipe en Vulkan logiciel), sans bus D-Bus de session et avec seulement Noto Sans et Satoshi (extraite localement de Better Lyrics, non commitée) comme polices**. Ce qui a été réellement vérifié :
 
 - compilation de tout le workspace en debug et en release ;
 - `cargo clippy --workspace --all-targets -- -D warnings` sans avertissement et `cargo fmt --all --check` propre ;
-- 89 tests unitaires dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration et compatibilité des anciennes clés `animation`/`[colors]`, migration unique des anciennes listes de sources vers YouLyPlus et lrc.red, huit préréglages et alias, cache, palette blanche fixe, fournisseurs avec réponses simulées dont YouLyPlus et lrc.red — champs `null`, ISRC invalides et URL hors lrc.red refusés —, protocole IPC dont `SetPreset`, constantes et fonctions d'animation Better Lyrics), 12 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo, balayage Better Lyrics, texte synchronisé par ligne, les trois styles, préréglage Minimal sans panneau de fond, crédit obligatoire toujours visible) et 26 tests dans `overlayrics` : 13 tests des raccourcis globaux avec un portail simulé (requêtes et déclencheurs, activations de la session courante, rejet d'une session périmée, échec puis nouvelle tentative après 5 s, flux fermé puis reprise, changement de configuration, arrêt propre), 6 tests Wayland/KDE (choix de l'écran KWin par nom, description ou modèle, marges `wlr-layer-shell` pour les neuf positions, échelle de tampon entière, glisser/redimensionner en mode édition, touche Échap, molette de taille du texte) et 7 tests de mise à jour (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement) ;
+- **153 tests** passent avec `cargo test --workspace --locked` : 109 tests dans `overlayrics-core` (analyse TTML/LRC/LRC enrichi/texte simple, nettoyage des métadonnées, horloge de synchronisation, configuration et compatibilité des anciennes clés `animation`/`[colors]`, migration unique des anciennes listes de sources vers YouLyPlus et lrc.red, huit préréglages et alias, cache, palette blanche fixe, fournisseurs avec réponses simulées dont YouLyPlus et lrc.red — champs `null`, ISRC invalides et URL hors lrc.red refusés —, protocole IPC dont `SetPreset`, et le module `anim` porté de Braccato : constantes citées, balayage, halo, vague de lettres et emphase, oscillation, défilement additif par ligne, cible et commit 0,5 s avant la ligne, focus et transitions interruptibles, horloge de lecture, mouvement réduit), 18 tests dans `overlayrics-render` (construction de scène, lignes, styles, points instrumentaux, découpage en mots, flou du halo, balayage, texte synchronisé par ligne, préréglage Minimal sans panneau de fond, crédit toujours visible, défilement additif sans saut, commit et cible de défilement, focus interruptible et origine d'échelle RTL/agents, échelle des lignes) et 26 tests dans `overlayrics` : 13 tests des raccourcis globaux avec un portail simulé (requêtes et déclencheurs, activations de la session courante, rejet d'une session périmée, échec puis nouvelle tentative après 5 s, flux fermé puis reprise, changement de configuration, arrêt propre), 6 tests Wayland/KDE (choix de l'écran KWin par nom, description ou modèle, marges `wlr-layer-shell` pour les neuf positions, échelle de tampon entière, glisser/redimensionner en mode édition, touche Échap, molette de taille du texte) et 7 tests de mise à jour (comparaison de versions, SHA-256, lecture de `SHA256SUMS`, réponse GitHub, extraction `.tar.gz`, remplacement atomique du binaire, chemin de l'exécutable après remplacement). S'y ajoutent 5 tests de l'outil de comparaison `ab_diff` (`cargo test -p overlayrics-render --example ab_diff`) : MAE, SSIM, dimensions, image d'écart ;
 - démarrage réel du démon sans Wayland ni D-Bus : socket IPC, `status`, `watch`, `toggle`, `offset`, `style`, `cache`, `diagnostics`, `autostart`, `update --check`, `quit` et les préréglages (`preset` seul liste les 8 préréglages en quatre groupes ; `preset minimal` et `preset better_lyrics` modifient la configuration enregistrée ; `preset apple_music` est refusé ; `show-config` confirme `background = false`, `font_size = 26.0`, `show_track_info = false` après Minimal, sans `animation` ni `[colors]` ; un nom inconnu est refusé avec le code 1) ont fonctionné, avec des erreurs Wayland, D-Bus et portail journalisées proprement et sans plantage.
 - les nouveaux fournisseurs ont été vérifiés en réel : lrc.red (recherche, fiche et TTML/LRC) et YouLyPlus via le miroir public `lyricsplus.binimum.org` (paroles KPoe mot à mot et recherche) ont répondu ; le domaine historique `lyricsplus.prjktla.my.id` était hors service et d'autres miroirs indisponibles, d'où la bascule automatique entre miroirs.
 - la chaîne de mise à jour a été exercée en réel : un build de test `0.0.9` a vu la release GitHub `v0.1.0` (« Mise à jour 0.1.0 disponible »), `overlayrics update` a téléchargé l'archive publiée, vérifié `SHA256SUMS`, extrait le binaire et remplacé l'exécutable (le fichier installé répond ensuite `overlayrics 0.1.0`) ; `overlayrics restart` a été vérifié après remplacement de l'exécutable sur disque (le démon relance le nouveau fichier et répond) ; le démon `0.3.0` face à la release `v0.3.0` répond « Overlayrics est à jour (version 0.3.0) » (et `0.2.0` face à `v0.1.0` répondait déjà « Overlayrics est à jour »).
-- les glyphes et leurs animations ont été exercés par des tests de rendu avec une police Noto Sans installée dans le dossier utilisateur : l'animation Better Lyrics, pour les paroles synchronisées mot et ligne et les trois styles, produit le balayage attendu ; le préréglage Minimal ne dessine aucun panneau de fond. L'animation à l'écran elle-même n'a pas pu être regardée.
+- le rendu hors écran `overlayrics render` (wgpu + cosmic-text) a été exercé sur llvmpipe avec Satoshi (48 px, 700, interligne 1,333) et comparé au moteur de référence `@braccato/core` 1.22.0 dans Chrome headless : sur la grille de 13 timestamps, MAE moyenne 1,56 / 255 et SSIM moyenne 0,960 (min 0,936, max 0,980) ; sur la vidéo 120 fps de 13 000 à 17 150 ms (499 images), MAE moyenne 1,95 et SSIM moyenne 0,952 ; 35 images sur 499 passent sous 0,94 (minimum 0,872 à 13 750 ms, décalage vertical de 2 à 4 px pendant environ 0,28 s au premier défilement, plus une image à 0,9396), les autres restant entre 0,94 et 0,962. Détails, méthode et limites dans [docs/AB_REPORT.md](docs/AB_REPORT.md) ; le protocole et les constantes citées sont dans [docs/ANIMATION_REFERENCE.md](docs/ANIMATION_REFERENCE.md).
+- le harnais A/B (`tools/ab/run.sh`) rejoue la grille de timestamps et la vidéo 120 fps avec la police Satoshi locale non commitée ; les images de comparaison ne sont pas identiques au pixel (rastérisation Skia contre atlas cosmic-text, halo gaussien, flou, ligne hébraïque sans police dans la VM, focus côté hôte). L'animation à l'écran elle-même n'a pas pu être regardée ;
+- sur llvmpipe, `overlayrics render --sequence 16000:17000:120` (121 images 760 × 440 sans fond, écriture PNG incluse) prend 26,78 s, soit ≈ 221 ms par image : c'est une mesure de rastériseur logiciel, pas une mesure de GPU.
 - les raccourcis globaux ont été vérifiés contre un portail simulé (toutes les demandes, activations, reprises après échec ou fermeture, changement de déclencheur) ; le portail réel `xdg-desktop-portal-kde` n'a pas pu être lancé ici.
-- le rendu de l'interface (overlay Wayland, fenêtre de réglages et onglets **Apparence**, **Overlay**, **Paroles** et **Mises à jour**, animation à l'écran) n'a pas pu être vu dans cette machine : il reste à valider sur la session KDE.
+- le rendu de l'interface (overlay Wayland, fenêtre de réglages et onglets **Apparence**, **Overlay**, **Paroles** et **Mises à jour**, animation à l'écran, flou de focus et halo réels) n'a pas pu être vu dans cette machine : il reste à valider sur la session KDE avec la méthode de [docs/TEST_KDE.md](docs/TEST_KDE.md#performances-et-animations-060).
 
 Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur une session KDE Plasma 6 réelle :
 
@@ -379,15 +383,15 @@ Ce qui **n'a pas pu être testé** dans cette machine et reste à valider sur un
 - rendu GPU réel (`wgpu` + `cosmic-text`), polices CJK/emojis, animations à l'écran et impact sur les FPS d'un jeu en plein écran ;
 - détection MPRIS/BlueZ réelle, icône tray, portail GlobalShortcuts réel (`xdg-desktop-portal-kde` : boîte de confirmation, raccourcis dans les réglages système KDE, reprise après refus) et fenêtre de réglages `egui` ;
 - le préréglage Minimal par-dessus un jeu en plein écran (lisibilité du contour, impact sur les FPS) ;
-- les objectifs de performance (**< 2 % d'un cœur au repos, < 150 Mo de RAM**) ne sont **pas mesurés** : aucun composant graphique n'a tourné ici. Les mesures restent à faire avec `top`/`ps` et `overlayrics diagnostics` sur la machine cible.
+- les objectifs de performance (**60–144 fps sans image sautée, < 2 % d'un cœur au repos, < 150 Mo de RAM**) ne sont **pas mesurés** sur GPU réel : aucun compositeur ni GPU matériel n'a tourné ici. La méthode de mesure (`ps`, capture 120 fps + `ffprobe`, `overlayrics diagnostics`) est fournie dans [docs/TEST_KDE.md](docs/TEST_KDE.md#performances-et-animations-060).
 
 ---
 
 ## Crédits et licence
 
 - **Auteur** : Matheotaku4 (`matheobeucler1@gmail.com`).
-- **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0) : fournisseur de paroles (API), base des crédits Unison et référence de l'animation et du thème blanc par défaut. Le thème par défaut de Better Lyrics 3.2.0.3 fixe les constantes (balayage, halo, vague de lettres, oscillation, défilement, flou, opacités des lignes voisines et texte blanc) et le moteur d'origine d'Overlayrics 0.2.0 fournit le rendu des paroles ; le modèle de paroles et les formats TTML/LRC suivent son écosystème. Overlayrics est publié sous GPL-3.0 pour respecter cette filiation.
-- **Braccato** (MIT) : premier moteur d'animation consulté pour la version 0.2.0.
+- **Better Lyrics** (https://github.com/better-lyrics/better-lyrics, GPL-3.0) : fournisseur de paroles (API), base des crédits Unison et référence de l'animation et du thème blanc par défaut. Version épinglée : 3.2.0.3 (commit `76e6475addd763ec7834ba63b13d483b908a0705`), thème `MaterialPulse` pour les listes de focus ; le modèle de paroles et les formats TTML/LRC suivent son écosystème. Overlayrics est publié sous GPL-3.0 pour respecter cette filiation.
+- **Braccato** (MIT, https://github.com/better-lyrics/braccato) : moteur d'animation DOM/Web Animations `@braccato/core` 1.22.0 (commit `b5b9571e7d8a8d72f705a38e18c285175c30b3ed`), porté en Rust pur dans `overlayrics-core::anim` (balayage, halo, vague de lettres, oscillation, défilement additif, focus, transitions interruptibles) ; constantes et formules citées dans [docs/ANIMATION_REFERENCE.md](docs/ANIMATION_REFERENCE.md). La police Satoshi, propriété de la fonderie ITF (licence ITF Free Font), n'est ni incluse ni redistribuée : elle est installée localement par l'utilisateur ou extraite de l'extension Better Lyrics pour les seuls tests locaux.
 - **Better Lyrics API** et **Unison** (base communautaire Better Lyrics) : fournisseurs de paroles ; les crédits Unison sont affichés dans l'overlay.
 - **LRCLIB** (https://lrclib.net) : fournisseur de paroles sans clé.
 - **YouLyPlus / LyricsPlus** (https://github.com/ibratabian17/LyricsPlus) : fournisseur de paroles (API KPoe v2, reformatage des paroles et synchronisation) ; crédit « Lyrics from YouLyPlus » affiché dans l'overlay.

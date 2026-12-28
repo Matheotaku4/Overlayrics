@@ -1,12 +1,27 @@
 //! GPU renderer for Overlayrics.
 //!
-//! `wgpu` draws rounded shapes and glyphs (shaped and rasterised with
-//! `cosmic-text`) into an offscreen RGBA texture, which is read back and
-//! presented by the Wayland layer-shell through a `wl_shm` buffer. Keeping the
-//! presentation on `wl_shm` avoids any dependency on a Vulkan WSI swapchain and
-//! works on every KWin/Wayland setup; all drawing still happens on the GPU.
+//! `wgpu` draws rounded shapes and instanced glyph quads (shaped and
+//! rasterised with `cosmic-text`) into an offscreen RGBA texture, which is
+//! read back and presented by the Wayland layer-shell through a `wl_shm`
+//! buffer. Keeping the presentation on `wl_shm` avoids any dependency on a
+//! Vulkan WSI swapchain and works on every KWin/Wayland setup; all drawing
+//! still happens on the GPU.
+//!
+//! Text effects that cannot live in the glyph shader use extra render passes
+//! on two full-size scratch textures:
+//!
+//! * the word glow renders the lit part of a timed word into a scratch
+//!   texture, blurs it with a separable Gaussian (continuous sigma from the
+//!   `0.8rem -> 0` radius of the reference) and composites white at 50 %;
+//! * the focus blur renders a line into a scratch texture, blurs it with a
+//!   separable Gaussian at the line's focus sigma and composites it.
+//!
+//! Vertex and instance buffers, the uniform buffers and the scratch textures
+//! are kept and grown as needed; a frame does not allocate a GPU buffer.
 
 pub mod scene;
+
+use std::ops::Range;
 
 use anyhow::{anyhow, Result};
 use bytemuck::{Pod, Zeroable};
@@ -15,7 +30,7 @@ use overlayrics_core::model::SourceCredit;
 use overlayrics_core::palette::Palette;
 use overlayrics_core::{LyricsDoc, TrackInfo};
 
-use crate::scene::{Scene, SceneBuilder};
+use crate::scene::{GlyphEffect, Scene, SceneBuilder};
 
 /// Logical pixels per glyph atlas side.
 pub const ATLAS_SIZE: u32 = 2048;
@@ -56,6 +71,9 @@ pub struct FrameRequest<'a> {
     pub credit: Option<&'a SourceCredit>,
     pub edit_mode: bool,
     pub paused: bool,
+    /// Reduced-motion preference: no line scale, no word wobble or letter
+    /// wave, static instrumental dots, no line-scroll differential effects.
+    pub reduced_motion: bool,
 }
 
 impl<'a> FrameRequest<'a> {
@@ -93,18 +111,20 @@ impl<'a> FrameRequest<'a> {
             credit: None,
             edit_mode: false,
             paused: false,
+            reduced_motion: false,
         }
     }
 }
 
+/// One instanced glyph quad.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct GlyphVertex {
-    pos: [f32; 2],
-    uv: [f32; 2],
-    color_a: [f32; 4],
-    color_b: [f32; 4],
-    sweep: [f32; 2],
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct GlyphInstance {
+    rect: [f32; 4],
+    uv_rect: [f32; 4],
+    color_plain: [f32; 4],
+    color_sweep: [f32; 4],
+    sweep: [f32; 4],
     flags: [f32; 4],
 }
 
@@ -119,6 +139,141 @@ struct ShapeVertex {
     half: [f32; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct FxParams {
+    texel: [f32; 2],
+    sigma: f32,
+    _pad: f32,
+}
+
+/// GPU buffer that keeps its allocation between frames and grows when a
+/// frame needs more room.
+struct GrowBuffer {
+    label: &'static str,
+    usage: wgpu::BufferUsages,
+    buffer: Option<wgpu::Buffer>,
+    capacity: u64,
+}
+
+impl GrowBuffer {
+    fn new(label: &'static str, usage: wgpu::BufferUsages) -> Self {
+        Self {
+            label,
+            usage,
+            buffer: None,
+            capacity: 0,
+        }
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let needed = (bytes.len() as u64).next_multiple_of(16);
+        if self.capacity < needed {
+            let size = (self.capacity * 2).max(needed).max(4096);
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size,
+                usage: self.usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity = size;
+        }
+        if let Some(buffer) = &self.buffer {
+            queue.write_buffer(buffer, 0, bytes);
+        }
+    }
+
+    fn buffer(&self) -> Option<&wgpu::Buffer> {
+        self.buffer.as_ref()
+    }
+}
+
+/// Uniform slots for the blur passes, bound with a dynamic offset.
+struct FxSlots {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    stride: u64,
+    capacity: usize,
+}
+
+impl FxSlots {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+        let stride = device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(std::mem::size_of::<FxParams>() as u32) as u64;
+        let capacity = 32;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fx params"),
+            size: stride * capacity as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = Self::bind_group(device, layout, &buffer);
+        Self {
+            buffer,
+            bind_group,
+            stride,
+            capacity,
+        }
+    }
+
+    fn bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        buffer: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fx params bind group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(std::mem::size_of::<FxParams>() as u64),
+                }),
+            }],
+        })
+    }
+
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        params: &[[f32; 4]],
+    ) {
+        if params.is_empty() {
+            return;
+        }
+        if params.len() > self.capacity {
+            let capacity = params.len().next_power_of_two();
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fx params"),
+                size: self.stride * capacity as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.bind_group = Self::bind_group(device, layout, &self.buffer);
+            self.capacity = capacity;
+        }
+        let mut bytes = vec![0u8; (self.stride as usize) * params.len()];
+        for (i, p) in params.iter().enumerate() {
+            let start = i * self.stride as usize;
+            bytes[start..start + 16].copy_from_slice(bytemuck::bytes_of(&FxParams {
+                texel: [p[0], p[1]],
+                sigma: p[2],
+                _pad: 0.0,
+            }));
+        }
+        queue.write_buffer(&self.buffer, 0, &bytes);
+    }
+}
+
 struct RenderTarget {
     width: u32,
     height: u32,
@@ -126,6 +281,12 @@ struct RenderTarget {
     view: wgpu::TextureView,
     readback: wgpu::Buffer,
     padded_bytes_per_row: u32,
+    fx_a: wgpu::TextureView,
+    fx_b: wgpu::TextureView,
+    _fx_a_texture: wgpu::Texture,
+    _fx_b_texture: wgpu::Texture,
+    fx_a_bg: wgpu::BindGroup,
+    fx_b_bg: wgpu::BindGroup,
 }
 
 struct CoverTexture {
@@ -142,14 +303,25 @@ pub struct Renderer {
     screen_bind_group: wgpu::BindGroup,
     glyph_pipeline: wgpu::RenderPipeline,
     shape_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
+    glow_pipeline: wgpu::RenderPipeline,
+    fx_uniform_layout: wgpu::BindGroupLayout,
+    fx_slots: FxSlots,
     atlas_texture: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     atlas_bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    fx_sampler: wgpu::Sampler,
     white_bind_group: wgpu::BindGroup,
     cover: Option<CoverTexture>,
     target: Option<RenderTarget>,
+    shape_buffer: GrowBuffer,
+    glyph_buffer: GrowBuffer,
+    shape_staging: Vec<ShapeVertex>,
+    glyph_staging: Vec<GlyphInstance>,
+    fx_params: Vec<[f32; 4]>,
     builder: SceneBuilder,
     frames: u64,
 }
@@ -227,6 +399,22 @@ impl Renderer {
             }],
         });
 
+        let fx_uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fx uniform layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(
+                        std::mem::size_of::<FxParams>() as u64
+                    ),
+                },
+                count: None,
+            }],
+        });
+
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture layout"),
             entries: &[
@@ -261,43 +449,55 @@ impl Renderer {
                 bind_group_layouts: &[Some(&screen_layout), Some(&texture_layout)],
                 immediate_size: 0,
             });
+        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blur pipeline layout"),
+            bind_group_layouts: &[Some(&fx_uniform_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
 
-        let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let color_target = [Some(wgpu::ColorTargetState {
+        let premul_blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let alpha_target = Some(wgpu::ColorTargetState {
             format: wgpu::TextureFormat::Rgba8Unorm,
-            blend,
+            blend: premul_blend,
             write_mask: wgpu::ColorWrites::ALL,
-        })];
+        });
+        // Effect layers are blended onto the target with premultiplied alpha;
+        // the blur passes replace the layer contents.
+        let replace_target = Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
 
         let glyph_attrs = [
             wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
+                format: wgpu::VertexFormat::Float32x4,
                 offset: 0,
                 shader_location: 0,
             },
             wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 8,
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
                 shader_location: 1,
             },
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x4,
-                offset: 16,
+                offset: 32,
                 shader_location: 2,
             },
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x4,
-                offset: 32,
+                offset: 48,
                 shader_location: 3,
             },
             wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 48,
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 64,
                 shader_location: 4,
             },
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x4,
-                offset: 56,
+                offset: 80,
                 shader_location: 5,
             },
         ];
@@ -309,8 +509,8 @@ impl Renderer {
                 entry_point: Some("vs_glyph"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<GlyphVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
+                    array_stride: std::mem::size_of::<GlyphInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &glyph_attrs,
                 })],
             },
@@ -321,7 +521,7 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("fs_glyph"),
                 compilation_options: Default::default(),
-                targets: &color_target,
+                targets: std::slice::from_ref(&alpha_target),
             }),
             multiview_mask: None,
             cache: None,
@@ -379,11 +579,62 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("fs_shape"),
                 compilation_options: Default::default(),
-                targets: &color_target,
+                targets: std::slice::from_ref(&alpha_target),
             }),
             multiview_mask: None,
             cache: None,
         });
+
+        let fullscreen_pipeline =
+            |label: &str, entry: &str, target: Option<wgpu::ColorTargetState>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&blur_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_fullscreen"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[target],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let blur_pipeline = fullscreen_pipeline("blur pipeline", "fs_blur", replace_target);
+        let fx_composite_pipeline = |label: &str, entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&blur_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: std::slice::from_ref(&alpha_target),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let composite_pipeline = fx_composite_pipeline("focus composite pipeline", "fs_composite");
+        let glow_pipeline = fx_composite_pipeline("glow composite pipeline", "fs_glow");
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear clamp"),
@@ -395,6 +646,17 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
+        let fx_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("fx linear clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let fx_slots = FxSlots::new(&device, &fx_uniform_layout);
 
         let (atlas_texture, atlas_view, atlas_bind_group) =
             make_atlas(&device, &texture_layout, &sampler);
@@ -409,14 +671,25 @@ impl Renderer {
             screen_bind_group,
             glyph_pipeline,
             shape_pipeline,
+            blur_pipeline,
+            composite_pipeline,
+            glow_pipeline,
+            fx_uniform_layout,
+            fx_slots,
             atlas_texture,
             atlas_view,
             atlas_bind_group,
             texture_layout,
             sampler,
+            fx_sampler,
             white_bind_group,
             cover: None,
             target: None,
+            shape_buffer: GrowBuffer::new("shape vertices", wgpu::BufferUsages::VERTEX),
+            glyph_buffer: GrowBuffer::new("glyph instances", wgpu::BufferUsages::VERTEX),
+            shape_staging: Vec::new(),
+            glyph_staging: Vec::new(),
+            fx_params: Vec::new(),
             builder: SceneBuilder::new(ATLAS_SIZE),
             frames: 0,
         })
@@ -514,7 +787,9 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -528,6 +803,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let (fx_a, fx_b, fx_a_tex, fx_b_tex, fx_a_bg, fx_b_bg) = self.make_fx_layers(width, height);
         self.target = Some(RenderTarget {
             width,
             height,
@@ -535,7 +811,65 @@ impl Renderer {
             view,
             readback,
             padded_bytes_per_row: padded,
+            fx_a,
+            fx_b,
+            _fx_a_texture: fx_a_tex,
+            _fx_b_texture: fx_b_tex,
+            fx_a_bg,
+            fx_b_bg,
         });
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn make_fx_layers(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> (
+        wgpu::TextureView,
+        wgpu::TextureView,
+        wgpu::Texture,
+        wgpu::Texture,
+        wgpu::BindGroup,
+        wgpu::BindGroup,
+    ) {
+        let make = |label: &str| {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.fx_sampler),
+                    },
+                ],
+            });
+            (texture, view, bind_group)
+        };
+        let (a_tex, a_view, a_bg) = make("fx layer A");
+        let (b_tex, b_view, b_bg) = make("fx layer B");
+        (a_view, b_view, a_tex, b_tex, a_bg, b_bg)
     }
 
     fn reset_atlas(&mut self) {
@@ -587,37 +921,37 @@ impl Renderer {
             bytemuck::cast_slice(&[width as f32, height as f32, 0.0, 0.0]),
         );
 
-        let shape_vertices = scene.shape_vertices();
-        let glyph_vertices = scene.glyph_vertices();
+        scene.expand_shapes(&mut self.shape_staging);
+        scene.expand_glyphs(&mut self.glyph_staging);
+        self.shape_buffer.upload(
+            &self.device,
+            &self.queue,
+            bytemuck::cast_slice(&self.shape_staging),
+        );
+        self.glyph_buffer.upload(
+            &self.device,
+            &self.queue,
+            bytemuck::cast_slice(&self.glyph_staging),
+        );
 
-        let shape_buffer = if shape_vertices.is_empty() {
-            None
-        } else {
-            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("shape vertices"),
-                size: (shape_vertices.len() * std::mem::size_of::<ShapeVertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }))
-        };
-        if let Some(buf) = &shape_buffer {
-            self.queue
-                .write_buffer(buf, 0, bytemuck::cast_slice(&shape_vertices));
+        // Two blur passes (horizontal, vertical) per blurred or glowing batch.
+        self.fx_params.clear();
+        for batch in &scene.batches {
+            match batch.effect {
+                GlyphEffect::Direct => {}
+                GlyphEffect::FocusBlur { sigma_px } | GlyphEffect::Glow { sigma_px } => {
+                    let sigma = sigma_px.max(0.05);
+                    self.fx_params.push([1.0 / width as f32, 0.0, sigma, 0.0]);
+                    self.fx_params.push([0.0, 1.0 / height as f32, sigma, 0.0]);
+                }
+            }
         }
-        let glyph_buffer = if glyph_vertices.is_empty() {
-            None
-        } else {
-            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("glyph vertices"),
-                size: (glyph_vertices.len() * std::mem::size_of::<GlyphVertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }))
-        };
-        if let Some(buf) = &glyph_buffer {
-            self.queue
-                .write_buffer(buf, 0, bytemuck::cast_slice(&glyph_vertices));
-        }
+        self.fx_slots.upload(
+            &self.device,
+            &self.queue,
+            &self.fx_uniform_layout,
+            &self.fx_params,
+        );
 
         let mut encoder = self
             .device
@@ -626,8 +960,9 @@ impl Renderer {
             });
         {
             let target = self.target.as_ref().expect("target created above");
+            // First pass: clear the target and draw every rounded shape.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("overlayrics pass"),
+                label: Some("shapes pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
@@ -642,24 +977,88 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let Some(buf) = &shape_buffer {
-                pass.set_pipeline(&self.shape_pipeline);
-                pass.set_bind_group(0, &self.screen_bind_group, &[]);
-                let cover_bg = self
-                    .cover
-                    .as_ref()
-                    .map(|c| &c.bind_group)
-                    .unwrap_or(&self.white_bind_group);
-                pass.set_bind_group(1, cover_bg, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..(shape_vertices.len() as u32), 0..1);
+            if let Some(buf) = self.shape_buffer.buffer() {
+                if !self.shape_staging.is_empty() {
+                    pass.set_pipeline(&self.shape_pipeline);
+                    pass.set_bind_group(0, &self.screen_bind_group, &[]);
+                    let cover_bg = self
+                        .cover
+                        .as_ref()
+                        .map(|c| &c.bind_group)
+                        .unwrap_or(&self.white_bind_group);
+                    pass.set_bind_group(1, cover_bg, &[]);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..self.shape_staging.len() as u32, 0..1);
+                }
             }
-            if let Some(buf) = &glyph_buffer {
-                pass.set_pipeline(&self.glyph_pipeline);
-                pass.set_bind_group(0, &self.screen_bind_group, &[]);
-                pass.set_bind_group(1, &self.atlas_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..(glyph_vertices.len() as u32), 0..1);
+        }
+
+        let glyph_count = self.glyph_staging.len() as u32;
+        let slot_stride = self.fx_slots.stride;
+        let mut fx_slot = 0usize;
+        for batch in &scene.batches {
+            if batch.start >= batch.end || batch.end > glyph_count {
+                continue;
+            }
+            let target = self.target.as_ref().expect("target created above");
+            match batch.effect {
+                GlyphEffect::Direct => {
+                    draw_glyphs_pass(
+                        &mut encoder,
+                        &target.view,
+                        false,
+                        &self.glyph_pipeline,
+                        &self.screen_bind_group,
+                        &self.atlas_bind_group,
+                        self.glyph_buffer.buffer().expect("glyph buffer uploaded"),
+                        batch.start..batch.end,
+                    );
+                }
+                GlyphEffect::FocusBlur { .. } | GlyphEffect::Glow { .. } => {
+                    // Render the batch into layer A (transparent background).
+                    draw_glyphs_pass(
+                        &mut encoder,
+                        &target.fx_a,
+                        true,
+                        &self.glyph_pipeline,
+                        &self.screen_bind_group,
+                        &self.atlas_bind_group,
+                        self.glyph_buffer.buffer().expect("glyph buffer uploaded"),
+                        batch.start..batch.end,
+                    );
+                    // Horizontal blur: A -> B.
+                    blur_pass(
+                        &mut encoder,
+                        &target.fx_b,
+                        &self.blur_pipeline,
+                        &self.fx_slots.bind_group,
+                        (fx_slot as u32) * (slot_stride as u32),
+                        &target.fx_a_bg,
+                    );
+                    fx_slot += 1;
+                    // Vertical blur: B -> A.
+                    blur_pass(
+                        &mut encoder,
+                        &target.fx_a,
+                        &self.blur_pipeline,
+                        &self.fx_slots.bind_group,
+                        (fx_slot as u32) * (slot_stride as u32),
+                        &target.fx_b_bg,
+                    );
+                    fx_slot += 1;
+                    // Composite the blurred layer onto the target.
+                    let pipeline = match batch.effect {
+                        GlyphEffect::Glow { .. } => &self.glow_pipeline,
+                        _ => &self.composite_pipeline,
+                    };
+                    composite_pass(
+                        &mut encoder,
+                        &target.view,
+                        pipeline,
+                        &self.fx_slots.bind_group,
+                        &target.fx_a_bg,
+                    );
+                }
             }
         }
         {
@@ -717,6 +1116,104 @@ impl Renderer {
         self.frames += 1;
         Ok(pixels)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glyphs_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    clear: bool,
+    pipeline: &wgpu::RenderPipeline,
+    screen_bg: &wgpu::BindGroup,
+    atlas_bg: &wgpu::BindGroup,
+    glyph_buffer: &wgpu::Buffer,
+    instances: Range<u32>,
+) {
+    let load = if clear {
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    } else {
+        wgpu::LoadOp::Load
+    };
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("glyph pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, screen_bg, &[]);
+    pass.set_bind_group(1, atlas_bg, &[]);
+    pass.set_vertex_buffer(0, glyph_buffer.slice(..));
+    pass.draw(0..6, instances);
+}
+
+fn blur_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    fx_uniform_bg: &wgpu::BindGroup,
+    dynamic_offset: u32,
+    src_bg: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("blur pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, fx_uniform_bg, &[dynamic_offset]);
+    pass.set_bind_group(1, src_bg, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn composite_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    fx_uniform_bg: &wgpu::BindGroup,
+    src_bg: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("fx composite pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, fx_uniform_bg, &[0]);
+    pass.set_bind_group(1, src_bg, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 fn make_atlas(
@@ -817,13 +1314,12 @@ fn make_white(
 
 impl Scene {
     /// Expand shapes into triangle-list vertices (two triangles per shape).
-    pub(crate) fn shape_vertices(&self) -> Vec<ShapeVertex> {
-        let mut out = Vec::with_capacity(self.shapes.len() * 6);
+    pub(crate) fn expand_shapes(&self, out: &mut Vec<ShapeVertex>) {
+        out.clear();
+        out.reserve(self.shapes.len() * 6);
         for s in &self.shapes {
             let hw = s.w * 0.5;
             let hh = s.h * 0.5;
-            let cx = s.x + hw;
-            let cy = s.y + hh;
             let params = [s.radius, s.border, s.mode as f32, 0.0];
             let v = |px: f32, py: f32, u: f32, v: f32, lx: f32, ly: f32| ShapeVertex {
                 pos: [px, py],
@@ -838,39 +1334,27 @@ impl Scene {
             let lb = v(s.x, s.y + s.h, 0.0, 1.0, -hw, hh);
             let rb = v(s.x + s.w, s.y + s.h, 1.0, 1.0, hw, hh);
             out.extend_from_slice(&[lt, rt, lb, lb, rt, rb]);
-            let _ = (cx, cy);
         }
-        out
     }
 
-    /// Expand glyph quads into triangle-list vertices.
-    pub(crate) fn glyph_vertices(&self) -> Vec<GlyphVertex> {
-        let mut out = Vec::with_capacity(self.glyphs.len() * 6);
+    /// Convert glyph draws into GPU instances.
+    pub(crate) fn expand_glyphs(&self, out: &mut Vec<GlyphInstance>) {
+        out.clear();
+        out.reserve(self.glyphs.len());
         for g in &self.glyphs {
-            let u0 = g.uv[0];
-            let v0 = g.uv[1];
-            let u1 = g.uv[2];
-            let v1 = g.uv[3];
-            let flags = [
-                if g.use_sweep { 1.0 } else { 0.0 },
-                g.blur,
-                if g.is_color { 1.0 } else { 0.0 },
-                0.0,
-            ];
-            let v = |x: f32, y: f32, u: f32, vv: f32| GlyphVertex {
-                pos: [x, y],
-                uv: [u, vv],
-                color_a: g.color_a,
-                color_b: g.color_b,
-                sweep: g.sweep,
-                flags,
-            };
-            let lt = v(g.x, g.y, u0, v0);
-            let rt = v(g.x + g.w, g.y, u1, v0);
-            let lb = v(g.x, g.y + g.h, u0, v1);
-            let rb = v(g.x + g.w, g.y + g.h, u1, v1);
-            out.extend_from_slice(&[lt, rt, lb, lb, rt, rb]);
+            out.push(GlyphInstance {
+                rect: [g.x, g.y, g.w, g.h],
+                uv_rect: g.uv,
+                color_plain: g.color_a,
+                color_sweep: g.color_b,
+                sweep: [g.sweep[0], g.sweep[1], g.word[0], g.word[1]],
+                flags: [
+                    if g.use_sweep { 1.0 } else { 0.0 },
+                    if g.rtl { 1.0 } else { 0.0 },
+                    if g.is_color { 1.0 } else { 0.0 },
+                    if g.mask { 1.0 } else { 0.0 },
+                ],
+            });
         }
-        out
     }
 }

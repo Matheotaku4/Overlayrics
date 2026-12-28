@@ -1,9 +1,19 @@
-// Overlayrics GPU shaders: textured glyphs with sweep highlight, blur and tint,
-// plus rounded shapes (panels, cover art, rings, dots).
+// Overlayrics GPU shaders.
+//
+// * Glyphs are drawn as instanced quads. The sweep highlight is a soft mask
+//   evaluated in word-local coordinates: the lit amount is
+//   `clamp(1 - (x - e0) / (e1 - e0), 0, 1)` where `x` is the fragment position
+//   in word widths and `(e0, e1)` are the two stops of the Better Lyrics
+//   `linear-gradient` mask (feather `0.1`). RTL words mirror `x`.
+// * Focus blur and word glow are done by separate render passes (separable
+//   Gaussian blur and full-screen composites), not inside the glyph shader.
+// * Shapes are rounded boxes (panels, cover art, dots, rings).
+//
 // All colours are straight RGBA on input; outputs are premultiplied alpha.
 
 struct Screen {
     size: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> screen: Screen;
@@ -15,39 +25,59 @@ fn to_clip(pos: vec2<f32>) -> vec4<f32> {
 }
 
 // ---------------------------------------------------------------------------
-// Glyphs
+// Glyphs (instanced)
 // ---------------------------------------------------------------------------
 
 struct GlyphIn {
-    @location(0) pos: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) color_a: vec4<f32>,
-    @location(3) color_b: vec4<f32>,
-    @location(4) sweep: vec2<f32>,
-    // x: use_sweep, y: blur_px, z: is_color, w: unused
+    // x, y, width, height in physical pixels.
+    @location(0) rect: vec4<f32>,
+    // u0, v0, u1, v1 in the glyph atlas.
+    @location(1) uv_rect: vec4<f32>,
+    // Colour of a plain glyph (no sweep).
+    @location(2) color_plain: vec4<f32>,
+    // Colour of the sung overlay (sweep glyphs, fade-in overlays, glow source).
+    @location(3) color_sweep: vec4<f32>,
+    // Sweep stops e0, e1 (word widths) and the glyph span
+    // (offset in word widths, width in word widths).
+    @location(4) sweep: vec4<f32>,
+    // x: use_sweep, y: rtl, z: is_color, w: mask (glow source coverage)
     @location(5) flags: vec4<f32>,
 };
 
 struct GlyphOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) color_a: vec4<f32>,
-    @location(2) color_b: vec4<f32>,
+    @location(1) color_plain: vec4<f32>,
+    @location(2) color_sweep: vec4<f32>,
     @location(3) sweep: vec2<f32>,
-    @location(4) flags: vec4<f32>,
-    @location(5) screen_x: f32,
+    @location(4) word_x: f32,
+    @location(5) flags: vec4<f32>,
 };
 
 @vertex
-fn vs_glyph(input: GlyphIn) -> GlyphOut {
+fn vs_glyph(input: GlyphIn, @builtin(vertex_index) vi: u32) -> GlyphOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let c = corners[vi];
+    let pos = input.rect.xy + c * input.rect.zw;
     var out: GlyphOut;
-    out.clip = to_clip(input.pos);
-    out.uv = input.uv;
-    out.color_a = input.color_a;
-    out.color_b = input.color_b;
-    out.sweep = input.sweep;
+    out.clip = to_clip(pos);
+    out.uv = mix(input.uv_rect.xy, input.uv_rect.zw, c);
+    out.color_plain = input.color_plain;
+    out.color_sweep = input.color_sweep;
+    out.sweep = input.sweep.xy;
+    var wx = input.sweep.z + c.x * input.sweep.w;
+    if (input.flags.y > 0.5) {
+        wx = 1.0 - wx;
+    }
+    out.word_x = wx;
     out.flags = input.flags;
-    out.screen_x = input.pos.x;
     return out;
 }
 
@@ -56,34 +86,34 @@ fn vs_glyph(input: GlyphIn) -> GlyphOut {
 
 @fragment
 fn fs_glyph(in: GlyphOut) -> @location(0) vec4<f32> {
-    var texel: vec4<f32>;
-    let blur = in.flags.y;
-    if (blur > 0.05) {
-        let dims = vec2<f32>(textureDimensions(atlas_tex));
-        let st = vec2<f32>(blur / dims.x, blur / dims.y);
-        var acc = textureSample(atlas_tex, atlas_samp, in.uv) * 0.28;
-        acc += textureSample(atlas_tex, atlas_samp, in.uv + vec2<f32>(st.x, 0.0)) * 0.09;
-        acc += textureSample(atlas_tex, atlas_samp, in.uv - vec2<f32>(st.x, 0.0)) * 0.09;
-        acc += textureSample(atlas_tex, atlas_samp, in.uv + vec2<f32>(0.0, st.y)) * 0.09;
-        acc += textureSample(atlas_tex, atlas_samp, in.uv - vec2<f32>(0.0, st.y)) * 0.09;
-        acc += textureSample(atlas_tex, atlas_samp, in.uv + st * 0.7) * 0.09;
-        acc += textureSample(atlas_tex, atlas_samp, in.uv - st * 0.7) * 0.09;
-        acc += textureSample(atlas_tex, atlas_samp, in.uv + vec2<f32>(st.x, -st.y) * 0.7) * 0.09;
-        acc += textureSample(atlas_tex, atlas_samp, in.uv + vec2<f32>(-st.x, st.y) * 0.7) * 0.09;
-        texel = min(acc * 1.18, vec4<f32>(1.0));
-    } else {
-        texel = textureSample(atlas_tex, atlas_samp, in.uv);
+    let texel = textureSample(atlas_tex, atlas_samp, in.uv);
+    let use_sweep = in.flags.x > 0.5;
+    let is_color = in.flags.z > 0.5;
+    let is_mask = in.flags.w > 0.5;
+
+    var lit = 0.0;
+    if (use_sweep) {
+        let span = max(in.sweep.y - in.sweep.x, 0.0001);
+        lit = clamp(1.0 - (in.word_x - in.sweep.x) / span, 0.0, 1.0);
     }
 
-    let is_color = in.flags.z > 0.5;
-    let sweep_t = select(0.0, smoothstep(in.sweep.x, in.sweep.y, in.screen_x), in.flags.x > 0.5);
-    let tint = mix(in.color_a, in.color_b, sweep_t);
+    if (is_mask) {
+        // Glow source: white coverage of the lit part of the overlay.
+        let cover = select(1.0, lit, use_sweep);
+        let a = texel.a * in.color_sweep.a * cover;
+        return vec4<f32>(a, a, a, a);
+    }
     if (is_color) {
-        let a = texel.a * select(1.0, tint.a, in.flags.w > 0.5);
+        let a = texel.a * select(in.color_plain.a, in.color_sweep.a * lit, use_sweep);
         return vec4<f32>(texel.rgb * a, a);
     }
-    let a = texel.a * tint.a;
-    return vec4<f32>(tint.rgb * a, a);
+    if (use_sweep) {
+        // Highlight overlay: sung colour, alpha masked by the sweep.
+        let a = texel.a * in.color_sweep.a * lit;
+        return vec4<f32>(in.color_sweep.rgb * a, a);
+    }
+    let a = texel.a * in.color_plain.a;
+    return vec4<f32>(in.color_plain.rgb * a, a);
 }
 
 // ---------------------------------------------------------------------------
@@ -149,4 +179,70 @@ fn fs_shape(in: ShapeOut) -> @location(0) vec4<f32> {
         a = color.a * inside;
     }
     return vec4<f32>(color.rgb * a, a);
+}
+
+// ---------------------------------------------------------------------------
+// Full-screen effects: focus blur, glow blur and composites
+// ---------------------------------------------------------------------------
+
+struct FxParams {
+    // Direction step in UV units for one pixel along the blur axis.
+    texel: vec2<f32>,
+    sigma: f32,
+    _pad: f32,
+};
+
+@group(0) @binding(0) var<uniform> blur_params: FxParams;
+@group(1) @binding(0) var fx_tex: texture_2d<f32>;
+@group(1) @binding(1) var fx_samp: sampler;
+
+struct FsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> FsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = positions[vi];
+    var out: FsOut;
+    out.clip = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return out;
+}
+
+// One direction of a separable Gaussian blur. `sigma` is in pixels and the
+// kernel is sampled at integer pixel offsets, so the result is the same for
+// any blur radius (continuous sigma).
+@fragment
+fn fs_blur(in: FsOut) -> @location(0) vec4<f32> {
+    let sigma = max(blur_params.sigma, 0.05);
+    let radius = min(32, i32(ceil(3.0 * sigma)));
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var i = -radius; i <= radius; i = i + 1) {
+        let fi = f32(i);
+        let w = exp(-0.5 * fi * fi / (sigma * sigma));
+        acc = acc + textureSample(fx_tex, fx_samp, in.uv + blur_params.texel * fi) * w;
+        wsum = wsum + w;
+    }
+    return acc / max(wsum, 0.0001);
+}
+
+// Draw a blurred focus layer as-is (colours already carry their alpha).
+@fragment
+fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
+    return textureSample(fx_tex, fx_samp, in.uv);
+}
+
+// Draw a blurred glow layer: white at 50 % alpha
+// (`--blyrics-glow-color: rgb(255 255 255 / 0.5)`).
+@fragment
+fn fs_glow(in: FsOut) -> @location(0) vec4<f32> {
+    let a = textureSample(fx_tex, fx_samp, in.uv).a * 0.5;
+    return vec4<f32>(a, a, a, a);
 }

@@ -118,13 +118,15 @@ overlayrics status
   - ou `paroles : recherche en cours…`, puis `Aucune source n'a trouvé de paroles…` / une erreur réseau par source.
 - Terminal 1 : `nouveau morceau`, `recherche automatique des paroles`, puis `paroles chargées` et/ou `paroles trouvées dans le cache`, `pochette récupérée`.
 - Écran : l'overlay affiche titre + artiste en en-tête, les paroles se remplacent aux lignes « En attente… ». L'animation par défaut est **Better Lyrics** : pendant la lecture :
-  - la ligne active est mise en avant (échelle 1,0 contre 0,95 pour les autres) ; chaque mot est balayé progressivement avec un bord doux ; le texte est blanc (aucune couleur extraite de la pochette) : les mots chantés passent en blanc pleine opacité, les mots pas encore chantés restent plus discrets ;
-  - un mot tenu reçoit un halo bref et une vague de lettres en cascade (soulèvement puis retombée) ; une note longue (au moins 1,5 s) grossit légèrement ; le mot actif ondule un peu ;
-  - ligne terminée : fondu de sortie de 500 ms ; nouvelle ligne : fondu d'entrée de 330 ms ;
+  - la ligne qui chante est à l'échelle 1, les autres à 0,95 (transition `ease` de 166 ms au changement de ligne) ; chaque mot est balayé par un masque glissant à bord doux (10 % de la largeur du mot) ; le texte est blanc (aucune couleur extraite de la pochette) : les mots chantés passent en blanc pleine opacité, les mots pas encore chantés restent à 30 % d'opacité, le tout multiplié par l'opacité de focus de la ligne ;
+  - chaque mot reçoit une vague de lettres en cascade (soulèvement puis retombée, maintenue) ; le mot tenu reçoit un halo blanc bref (rayon 0,8rem → 0, au moins 1,2 s) ; une note longue (plus de 1,5 s, par exemple un mot tenu plus d'une seconde et demie) grossit ses lettres (`scale(1.08)`) ; le mot actif ondule un peu (`scaleX(1.025)` et léger décalage) ;
+  - le focus suit le moteur : la ligne suivante est mise en avant (opacité 1) 0,5 s avant son début environ, la ligne précédente passe à 0,78 puis 0,45 puis 0,21 ; les lignes à venir sont à 0,9 / 0,73 / 0,48 / 0,25 avec un flou de 0 / 0 / 0,4 / 1 px (flou relatif à la taille de police) ; les transitions d'opacité et de flou durent 360 ms `ease-in-out` ; la ligne qui vient de finir de chanter reste blanche (surlignage) mais prend l'opacité de focus tant que la suivante n'a pas commencé ;
+  - surlignage : fondu de sortie de 500 ms quand une ligne quitte le chant ; en entrée de ligne, le surlignage est posé par le balayage (fondu de 330 ms pour les mots synchronisés par ligne) ;
   - si la source est synchronisée ligne (LRC simple, comme « Let's Dance »), la ligne se révèle mot par mot (un mot toutes les 50 ms), chacun en fondu sur 330 ms avec halo, courte oscillation et vague de lettres ;
-  - dans les styles Défilement et Panneau latéral, le défilement est chronométré avec une courbe douce (825 ms pour la ligne active) et place la ligne active à 37 % de la hauteur en Défilement (40 % en Panneau latéral) ; les lignes voisines sont à 90 / 73 / 48 / 25 % d'opacité avec l'échelle 0,95 pour les lignes inactives et un flou de 0 / 0,4 / 1 px ; au changement de ligne, la nouvelle ligne active grandit de 0,95 à 1,0 et l'ancienne revient à 0,95 en 166 ms ; les lignes déjà chantées ont une opacité remplacée par 0,78 (à une ligne) puis 0,45 (à deux lignes) ;
+  - dans les styles Défilement et Panneau latéral, le défilement est chronométré avec une courbe douce (825 ms pour la ligne active) et se déclenche 0,5 s avant le début de la ligne suivante ; la ligne d'ancre est placée à 37 % de la hauteur en Défilement (40 % en Panneau latéral) ; les lignes voisines sont à 90 / 73 / 48 / 25 % d'opacité avec l'échelle 0,95 pour les lignes inactives et un flou de 0 / 0,4 / 1 px ; les lignes déjà chantées ont une opacité de 0,78 (à une ligne) puis 0,45 (à deux lignes) ;
   - les lignes inactives sont plus discrètes ; le crédit de la source apparaît en bas ;
-  - des points animés apparaissent pendant les passages instrumentaux (trous de plusieurs secondes).
+  - des points animés apparaissent pendant les passages instrumentaux (trous de plusieurs secondes) ;
+  - avec `OVERLAYRICKS_REDUCED_MOTION=1` (ou si KDE a `AnimationDurationFactor=0` dans `~/.config/kdeglobals`), l'échelle des lignes, l'oscillation, la vague de lettres et les points instrumentaux disparaissent ; le balayage, le halo, les fondus et le défilement restent.
 - Pause → l'affichage se fige. Reprise → il continue. Avance/retour rapide dans le lecteur → les paroles se recalent (saut direct pour un grand déplacement, ajustement doux pour un petit écart).
 - Morceau suivant → nouvelles paroles automatiquement, nouvelle pochette.
 
@@ -285,8 +287,8 @@ overlayrics settings
   - `Oublier le choix manuel` : l'overlay reprend la recherche automatique.
   - Avec une source Unison, lrc.red ou YouLyPlus, le crédit (« Lyrics from Unison … », « Lyrics from lrc.red », « Lyrics from YouLyPlus ») reste affiché en bas de l'overlay même si « Source des paroles » est décoché dans l'onglet **Apparence**.
 - **Raccourcis** : décoche « Activer les raccourcis globaux » → les raccourcis ne réagissent plus et l'onglet affiche `désactivé` ; recoche → ils se relient à nouveau. Change un déclencheur (ex. `LOGO+SHIFT+F6` pour `toggle`), puis appuie sur `Entrée` ou clique ailleurs dans la fenêtre → l'état `lié : …` se met à jour et la nouvelle combinaison fonctionne.
-- **Mises à jour** : l'onglet affiche la version installée (`0.5.0`), la dernière version publiée et la date de la dernière vérification (la vérification automatique a lieu au démarrage). `Vérifier maintenant` interroge GitHub sans rien installer : le message doit indiquer soit `Overlayrics est à jour (version 0.5.0)`, soit `Mise à jour X.Y.Z disponible`. Si une version plus récente est publiée (après le tag `vX.Y.Z` et la fin du workflow de release), `Installer la mise à jour` télécharge l'archive, vérifie `SHA256SUMS`, remplace l'exécutable puis active `Redémarrer Overlayrics` ; le redémarrage relance le démon avec la nouvelle version (vérifie `overlayrics --version`). En CLI : `overlayrics update --check`, puis `overlayrics update` et `overlayrics restart` si une version est disponible. Décoche « Rechercher les nouvelles versions automatiquement » → `overlayrics show-config | grep -A1 '\[update\]'` montre `auto = false` et aucune vérification automatique ne part au démarrage suivant.
-- **Système** : statistiques du cache (paroles, pochettes, taille), bouton `Vider le cache des paroles` (les choix manuels et décalages sont conservés), diagnostic (version `0.5.0`, GPU, état de l'overlay, mode édition, lancement au démarrage, statut, position, alerte éventuelle) et liste des lecteurs détectés avec leur bus.
+- **Mises à jour** : l'onglet affiche la version installée (`0.6.0`), la dernière version publiée et la date de la dernière vérification (la vérification automatique a lieu au démarrage). `Vérifier maintenant` interroge GitHub sans rien installer : le message doit indiquer soit `Overlayrics est à jour (version 0.6.0)`, soit `Mise à jour X.Y.Z disponible`. Si une version plus récente est publiée (après le tag `vX.Y.Z` et la fin du workflow de release), `Installer la mise à jour` télécharge l'archive, vérifie `SHA256SUMS`, remplace l'exécutable puis active `Redémarrer Overlayrics` ; le redémarrage relance le démon avec la nouvelle version (vérifie `overlayrics --version`). En CLI : `overlayrics update --check`, puis `overlayrics update` et `overlayrics restart` si une version est disponible. Décoche « Rechercher les nouvelles versions automatiquement » → `overlayrics show-config | grep -A1 '\[update\]'` montre `auto = false` et aucune vérification automatique ne part au démarrage suivant.
+- **Système** : statistiques du cache (paroles, pochettes, taille), bouton `Vider le cache des paroles` (les choix manuels et décalages sont conservés), diagnostic (version `0.6.0`, GPU, état de l'overlay, mode édition, lancement au démarrage, statut, position, alerte éventuelle) et liste des lecteurs détectés avec leur bus.
 - Ferme la fenêtre : l'overlay continue de fonctionner. Rouvre-la : les valeurs sont toujours là. Puis :
   ```bash
   overlayrics quit
@@ -309,6 +311,34 @@ overlayrics settings
   ```
 
 ---
+
+## Performances et animations (0.6.0)
+
+Les budgets visés sont **60–144 fps sans image sautée**, **moins de 2 % d'un cœur CPU au repos** et **moins de 150 Mo de RAM**. Ils n'ont pas pu être mesurés sur GPU réel dans la machine de développement (Mesa llvmpipe logiciel seulement) : voici la méthode de mesure à appliquer sur la session KDE.
+
+```bash
+# 1. GPU et version réellement utilisés
+overlayrics diagnostics | grep -E '"version"|"gpu"'
+
+# 2. CPU et RAM : lancer une chanson avec paroles pendant 2 min, puis
+#    relever trois échantillons espacés de 20 s (au repos et pendant la chanson)
+ps -o pid,%cpu,rss,etime,cmd -C overlayrics
+
+# 3. Fluidité : enregistrer 10 s de l'écran à 120 fps avec l'overlay visible
+#    pendant un passage rapide (OBS, ou wf-recorder -r 120), puis vérifier
+#    les horodatages des images :
+wf-recorder -r 120 -c libx264 -f /tmp/overlayrics-120fps.mp4
+ffprobe -v error -select_streams v:0 -show_entries frame=pts_time \
+  -of csv=p=0 /tmp/overlayrics-120fps.mp4 | \
+  python3 -c 'import sys; t=[float(x) for x in sys.stdin]; d=[b-a for a,b in zip(t,t[1:])]; print("images", len(t), "écart max ms", round(max(d)*1000,2), "images > 12 ms", sum(x>0.012 for x in d))'
+```
+
+- **CPU** : `%CPU` de `ps` est exprimé pour un cœur (100 = un cœur plein). L'objectif « < 2 % d'un cœur » correspond donc à `%CPU` < 2 au repos (overlay visible, sans animation) ; pendant une chanson, noter la valeur sans juger d'objectif.
+- **RAM** : colonne `rss` en Kio ; l'objectif est < 150 000 Kio (≈ 150 Mo).
+- **FPS** : l'écart entre deux images d'une capture 120 fps doit rester ≤ 12 ms (au plus 1 image sautée isolée) ; `overlayrics render --sequence` reste la référence de comparaison hors écran.
+- **Animations** : refaire l'étape 3 (Défilement, Panneau latéral, Karaoké) et vérifier aussi `OVERLAYRICKS_REDUCED_MOTION=1 overlayrics restart` (ou `AnimationDurationFactor=0` dans `[KDE]` de `~/.config/kdeglobals`) : l'échelle des lignes, l'oscillation, la vague de lettres et les points instrumentaux doivent disparaître, le balayage, le halo, les fondus et le défilement rester.
+- **Harnais A/B** : sur une machine avec Node ≥ 22, Chrome/Chromium et la police Satoshi locale, `tools/ab/run.sh` rejoue la grille de 13 timestamps et la vidéo 120 fps ; voir `docs/AB_REPORT.md` pour les résultats obtenus en llvmpipe.
+- **Rendu hors écran** : `overlayrics render --lyrics fichier.ttml --time 15900 --out frame.png` (ou `--sequence 13000:17150:120 --out dossier`) permet de comparer une image ou une séquence sans compositeur.
 
 ## Ce qu'il faut m'envoyer si quelque chose ne marche pas
 

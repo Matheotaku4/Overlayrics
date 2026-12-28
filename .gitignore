@@ -4,3 +4,8 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+# A/B harness local artifacts: Satoshi is extracted from Better Lyrics for local
+# tests only (ITF FFL forbids redistributing the font or converted copies).
+/tools/ab/fonts/
+/tools/ab/node_modules/
+/out/
