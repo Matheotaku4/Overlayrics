@@ -62,7 +62,7 @@
       <div class="stage-wrap" id="demo">
         <div class="stage-head">
           <span class="mono-tag">browser simulation</span>
-          <span class="mono-tag dim">Better Lyrics motion · fictional track</span>
+          <span class="mono-tag dim">Better Lyrics motion · <b>Killer Queen</b> — Queen</span>
         </div>
 
         <div class="stage" id="stage" data-style="scroll" data-out="headset">
@@ -88,18 +88,40 @@
             <div class="horizon-glow"></div>
           </div>
 
-          <!-- Overlay lyrics -->
-          <div class="overlay-layer" id="overlay">
-            <div class="panel-card" aria-hidden="true">
+          <!-- Overlay lyrics: the live simulation of the Rust engine -->
+          <div class="overlay-layer" id="overlay" aria-hidden="true">
+            <div class="track-header" id="track-header">Killer Queen — Queen</div>
+
+            <div class="panel-card" id="panel-card">
               <div class="cover">
-                <span class="cover-ring"></span>
-                <span class="cover-title">Paper<br>Satellites</span>
-                <span class="cover-artist">Night Bus Radio</span>
+                <svg class="cover-crown" viewBox="0 0 64 38" aria-hidden="true">
+                  <path d="M6 27 L3 10 L17 19 L25 6 L32 15 L39 6 L47 19 L61 10 L58 27 Z" fill="none" stroke="#ffd97a" stroke-width="2.6" stroke-linejoin="round"/>
+                  <circle cx="3" cy="9" r="2.6" fill="#ffd97a"/>
+                  <circle cx="25" cy="5" r="2.6" fill="#ffd97a"/>
+                  <circle cx="39" cy="5" r="2.6" fill="#ffd97a"/>
+                  <circle cx="61" cy="9" r="2.6" fill="#ffd97a"/>
+                  <circle cx="32" cy="23" r="3.2" fill="#ff7a9c"/>
+                  <rect x="6" y="30" width="52" height="3.4" rx="1.7" fill="#ffd97a"/>
+                </svg>
+                <span class="cover-title">Killer<br>Queen</span>
+                <span class="cover-artist">Queen · 1974</span>
               </div>
+              <div class="panel-title">Killer Queen</div>
+              <div class="panel-artist">Queen</div>
+              <div class="panel-lyrics" id="panel-lyrics"></div>
+              <p class="panel-credit">Lyrics: LRCLIB</p>
             </div>
-            <div class="lyrics" id="lyrics" aria-hidden="true"></div>
-            <div class="instrumental" id="instrumental" aria-hidden="true"><i></i><i></i><i></i></div>
-            <p class="credit">Fictional song · lyrics invented for this demo</p>
+
+            <div class="lyrics-host" id="lyrics-host">
+              <div class="lyrics" id="lyrics"></div>
+            </div>
+
+            <div class="overlay-status" id="overlay-status" hidden>
+              <span id="overlay-status-text">Loading lyrics from LRCLIB…</span>
+              <button type="button" id="lyrics-retry" hidden>Retry</button>
+            </div>
+
+            <p class="credit" id="credit">Lyrics: LRCLIB</p>
           </div>
         </div>
 
@@ -109,8 +131,9 @@
               <span class="play-icon" aria-hidden="true"></span>
               <span class="play-label" id="play-label">Pause</span>
             </button>
-            <span class="clock" id="clock">0:00.0 / 0:35.0</span>
-            <input class="seek" id="seek" type="range" min="0" max="35" step="0.05" value="0" aria-label="Seek in the demo track">
+            <span class="clock" id="clock">0:00.0 / 3:00.0</span>
+            <input class="seek" id="seek" type="range" min="0" max="180" step="0.05" value="0" aria-label="Seek in “Killer Queen”">
+            <button class="jump-btn" id="jump-chorus" type="button" title="Jump to the first chorus (0:26)">Chorus</button>
           </div>
 
           <div class="deck-row options">
@@ -139,7 +162,7 @@
             <div><dt>lyric time</dt><dd id="t-total">+74 ms ahead</dd></div>
           </dl>
         </div>
-        <p class="stage-note">A browser simulation of the Better Lyrics motion and the 0.8.0 sync model — not a screen capture of the app. The game, the song and its lyrics are invented for this page.</p>
+        <p class="stage-note">A live browser replay of the real engine: the word sweep (soft mask edge, 10% early, 1.6× the word), halo, letter wave, wobble, focus lists and additive per-line scroll of Overlayrics 0.8.0, plus the 0.8.0 sync model. The lyrics and word timings of “Killer Queen” by Queen load live from LRCLIB; the game scene and the player telemetry are simulated for this page.</p>
       </div>
     </section>
 
@@ -271,23 +294,27 @@
 
       <div class="gallery">
         <figure class="shot shot-wide">
-          <img src="assets/overlay-defilement.png" alt="Scroll style over a KDE Plasma 6 desktop with a Better Lyrics word sweep and halo.">
-          <figcaption><span>Scroll</span> Five lines drifting under a word-by-word sweep, over a Plasma desktop.</figcaption>
+          <img src="assets/overlay-scroll.webp" width="1920" height="1080" loading="lazy" alt="Real Overlayrics frame in Scroll style over a fictional full-screen game on KDE Plasma 6: “She's a killer queen” is mid-sweep in white with a soft halo while the next lines wait, dimmed.">
+          <figcaption><span>Scroll · real engine</span> A frame rendered by the Rust engine at 27.6 s of “Killer Queen”: the word “killer” is half swept behind a soft mask edge, its halo is still glowing, and the focus lists fade the lines around it.</figcaption>
         </figure>
         <figure class="shot">
-          <img src="assets/panneau-lateral.png" alt="Side panel style with cover art, title, artist and white lyrics.">
-          <figcaption><span>Side panel</span> Cover, title, artist and lyrics in one quiet block.</figcaption>
+          <img src="assets/style-panel.webp" width="1600" height="1000" loading="lazy" alt="Side panel style: original illustrated Killer Queen cover beside the real engine's narrow dark card with title, artist and white scrolling lyrics.">
+          <figcaption><span>Side panel</span> The real panel next to an original cover illustration: title, artist and the same word-by-word engine in one tall, quiet column.</figcaption>
         </figure>
         <figure class="shot">
-          <img src="assets/animation-better-lyrics.png" alt="Close view of the Better Lyrics animation: white word sweep, halo, letter wave and dimmed neighbours.">
-          <figcaption><span>Better Lyrics</span> Sweep, halo, letter wave, focus on the neighbours.</figcaption>
+          <img src="assets/style-karaoke.webp" width="1600" height="1000" loading="lazy" alt="Karaoke style rendered by the Overlayrics engine: the sung line “Dynamite with a laser beam” sweeps in white while the next line waits in smaller type.">
+          <figcaption><span>Karaoke</span> One big sung line with its word sweep and halo; the next line waits below at 60%.</figcaption>
         </figure>
         <figure class="shot">
-          <img src="assets/preset-minimal.png" alt="Minimal game preset: small white lyrics of 26 pixels without a background panel over a game.">
-          <figcaption><span>Minimal</span> 26&nbsp;px, no panel, stronger outline — made for full-screen games.</figcaption>
+          <img src="assets/preset-minimal.webp" width="1600" height="1000" loading="lazy" alt="Minimal game preset: small white lyrics with a strong outline, no panel and no track info, over a fictional space game.">
+          <figcaption><span>Minimal preset</span> 26&nbsp;px, no panel, stronger outline — made for full-screen games.</figcaption>
+        </figure>
+        <figure class="shot shot-wide">
+          <img src="assets/motion-anatomy.webp" width="1600" height="900" loading="lazy" alt="Explainer of the Better Lyrics motion with real engine close-ups: sweep mask, halo and letter wave, focus lists and per-line scroll durations.">
+          <figcaption><span>Motion anatomy</span> The constants behind the look — soft sweep mask, halo, letter wave, focus lists and per-line additive scroll — shown on real engine frames.</figcaption>
         </figure>
       </div>
-      <p class="fine-print">Illustrations drawn for the project, not screen captures — the real result depends on your fonts, theme, player and track. The demo above is a separate browser simulation.</p>
+      <p class="fine-print">Scroll, Side panel, Karaoke and Minimal are frames drawn by the real Rust engine (<code>overlayrics render</code>, 0.8.0) on the real word timings of “Killer Queen”; the desktops, the game scenes and the cover illustration around them are drawn for the project. The live demo above runs the same motion model in your browser.</p>
 
       <div class="look-lower">
         <div class="presets">
@@ -382,7 +409,7 @@ overlayrics preset minimal</code></pre>
       <a href="https://github.com/Matheotaku4/Overlayrics/blob/main/docs/TEST_KDE.md">KDE test guide (French)</a>
       <a href="https://github.com/Matheotaku4/Overlayrics/issues">Issues</a>
     </div>
-    <p class="fine-print">Overlayrics is an independent project. Better Lyrics, Braccato, LRCLIB, Unison, YouLyPlus and lrc.red are credited in the README. The demo song “Paper Satellites” by “Night Bus Radio” is fictional.</p>
+    <p class="fine-print">Overlayrics is an independent project. Better Lyrics, Braccato, LRCLIB, Unison, YouLyPlus and lrc.red are credited in the README. “Killer Queen” is written by Freddie Mercury and performed by Queen; the demo loads its lyrics and word timings from LRCLIB. The game scene and the player telemetry are simulated.</p>
   </footer>
 
   <script src="app.js" defer></script>
