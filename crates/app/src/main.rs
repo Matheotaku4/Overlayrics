@@ -86,6 +86,13 @@ enum Commands {
     /// Annule le décalage du morceau en cours
     #[command(name = "reset-track-offset")]
     ResetTrackOffset,
+    /// Oublie le décalage appris pour la sortie audio (toutes avec `--all`)
+    #[command(name = "reset-learned-offset")]
+    ResetLearnedOffset {
+        /// Oublie le décalage appris pour toutes les sorties audio
+        #[arg(long)]
+        all: bool,
+    },
     /// Change de style : karaoke, scroll, panel ou next
     Style { value: Option<String> },
     /// Applique un préréglage d'apparence : better_lyrics (défaut), minimal,
@@ -314,8 +321,11 @@ fn print_state_text(state: &StateSnapshot) {
         }
     );
     println!(
-        "  décalage  : global {} ms · morceau {} ms · sortie auto {:+} ms",
-        state.config.overlay.offset_ms, state.per_track_offset_ms, state.auto_offset_ms
+        "  décalage  : global {} ms · morceau {} ms · sortie auto {:+} ms · appris {:+} ms",
+        state.config.overlay.offset_ms,
+        state.per_track_offset_ms,
+        state.auto_offset_ms,
+        state.learned_offset_ms
     );
     if let Some(choice) = &state.manual_choice {
         println!("  choix     : {choice}");
@@ -462,6 +472,7 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
         },
         Commands::SetTrackOffset { ms } => Command::SetTrackOffset { ms: *ms },
         Commands::ResetTrackOffset => Command::ResetTrackOffset,
+        Commands::ResetLearnedOffset { all } => Command::ResetLearnedOffset { all: *all },
         Commands::Style { value } => match value.as_deref().unwrap_or("next") {
             "next" => Command::StyleNext,
             other => Command::SetStyle {
@@ -648,6 +659,13 @@ fn run_client(command: &Commands, json: bool) -> Result<()> {
                 println!("Décalage du morceau : {v:+} ms");
             } else {
                 println!("OK");
+            }
+        }
+        Commands::ResetLearnedOffset { all } => {
+            if *all {
+                println!("Décalages appris oubliés (toutes sorties)");
+            } else {
+                println!("Décalage appris oublié pour la sortie audio");
             }
         }
         Commands::Cache {

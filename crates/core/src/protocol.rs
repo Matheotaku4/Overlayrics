@@ -38,6 +38,12 @@ pub enum Command {
         ms: i32,
     },
     ResetTrackOffset,
+    /// Forget the learned residual offset for the current audio output, or
+    /// for every output when `all` is true.
+    ResetLearnedOffset {
+        #[serde(default)]
+        all: bool,
+    },
     StyleNext,
     SetStyle {
         style: String,
@@ -243,6 +249,10 @@ pub struct StateSnapshot {
     pub per_track_offset_ms: i32,
     /// Automatic output latency offset currently applied (ms, always >= 0).
     pub auto_offset_ms: i32,
+    /// Learned residual offset currently applied on top of `auto_offset_ms`.
+    pub learned_offset_ms: i32,
+    /// Number of tracks kept in the learning for the current output.
+    pub learned_tracks: usize,
     pub visible: bool,
     pub edit_mode: bool,
     pub overlay_error: Option<String>,

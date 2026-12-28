@@ -10,7 +10,7 @@ use overlayrics_core::model::TrackInfo;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant};
 
 use crate::daemon::AppEvent;
-use crate::output::{query_pipewire, BluezTransport, PipeWireOutput};
+use crate::output::{query_pipewire, BluezTransport, PipeWireGraph};
 
 /// A detected media player with its current track and position.
 #[derive(Debug, Clone, PartialEq)]
@@ -506,7 +506,7 @@ pub async fn run(tx: calloop::channel::Sender<AppEvent>) {
     let mut interval = tokio::time::interval(Duration::from_millis(600));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_pipewire: Option<Instant> = None;
-    let mut current_pipewire: Option<PipeWireOutput> = None;
+    let mut current_pipewire: Option<PipeWireGraph> = None;
     let mut pipewire_sent = false;
     loop {
         interval.tick().await;
@@ -541,8 +541,9 @@ pub async fn run(tx: calloop::channel::Sender<AppEvent>) {
             bluez_transport,
         }));
 
-        // PipeWire default sink latency, via `pw-dump` (every 10 s while music
-        // plays, every 60 s at rest). Sent only when it changes.
+        // PipeWire audio graph (default sink, sinks and player streams with
+        // their real sink), via `pw-dump` (every 10 s while music plays, every
+        // 60 s at rest). Sent only when it changes.
         let period = if any_playing {
             Duration::from_secs(10)
         } else {

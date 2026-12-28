@@ -11,6 +11,7 @@ pub struct Paths {
     pub lyrics_cache_dir: PathBuf,
     pub covers_cache_dir: PathBuf,
     pub offsets_file: PathBuf,
+    pub output_offsets_file: PathBuf,
     pub choices_file: PathBuf,
     pub socket_file: PathBuf,
 }
@@ -37,6 +38,7 @@ impl Paths {
         let lyrics_cache_dir = cache_dir.join("lyrics");
         let covers_cache_dir = cache_dir.join("covers");
         let offsets_file = cache_dir.join("track-offsets.json");
+        let output_offsets_file = cache_dir.join("output-offsets.json");
         let choices_file = cache_dir.join("choices.json");
         let socket_file = runtime_dir.join("daemon.sock");
         Self {
@@ -47,6 +49,7 @@ impl Paths {
             lyrics_cache_dir,
             covers_cache_dir,
             offsets_file,
+            output_offsets_file,
             choices_file,
             socket_file,
         }
@@ -123,6 +126,10 @@ mod tests {
         );
         assert_eq!(p.config_file, PathBuf::from("/c/config.toml"));
         assert_eq!(p.socket_file, PathBuf::from("/r/daemon.sock"));
+        assert_eq!(
+            p.output_offsets_file,
+            PathBuf::from("/k/output-offsets.json")
+        );
         assert_eq!(p.lyrics_cache_dir, PathBuf::from("/k/lyrics"));
         assert_eq!(
             p.autostart_file(),

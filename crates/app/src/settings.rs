@@ -537,12 +537,26 @@ impl SettingsApp {
                 self.config.overlay.auto_offset = auto;
             }
             ui.label(
-                RichText::new(format!("appliqué : {:+} ms", self.snapshot.auto_offset_ms)).weak(),
+                RichText::new(format!(
+                    "auto {:+} ms · appris {:+} ms · {} morceaux",
+                    self.snapshot.auto_offset_ms,
+                    self.snapshot.learned_offset_ms,
+                    self.snapshot.learned_tracks
+                ))
+                .weak(),
             );
+            let can_forget =
+                self.snapshot.learned_offset_ms != 0 || self.snapshot.learned_tracks > 0;
+            if ui
+                .add_enabled(can_forget, egui::Button::new("Oublier le décalage appris"))
+                .clicked()
+            {
+                self.send(Command::ResetLearnedOffset { all: false });
+            }
         });
         ui.label(
             RichText::new(
-                "Lit le délai BlueZ (Bluetooth) et la latence de la sortie PipeWire. Appliqué au début du morceau, à la pause et au changement de sortie ; le décalage global reste un réglage manuel en plus.",
+                "Suit le flux du lecteur dans PipeWire jusqu'à sa vraie sortie (repli : sortie par défaut), lit le délai BlueZ (Bluetooth) et la latence de la sortie, puis apprend le décalage global manuel propre à chaque sortie : médiane de 3 à 5 morceaux cohérents, plafonnée à ±500 ms, jamais quand un décalage par morceau est utilisé. La valeur apprise est reportée dans le décalage global au début du morceau, au changement de sortie ou de lecteur et à l'activation de l'option (elle remplace le décalage global, sans s'y ajouter). Le décalage automatique reste figé au début du morceau, à la pause et au changement de sortie.",
             )
             .weak(),
         );

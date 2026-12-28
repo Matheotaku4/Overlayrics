@@ -257,6 +257,225 @@ impl OffsetStore {
     }
 }
 
+/// Learning of the manual global offset per audio output.
+///
+/// While a track plays on an output, the manual global offset value the user
+/// settles on (after a manual change) is kept as one sample for that track.
+/// The median of the last coherent tracks becomes the learned value for the
+/// output. At the next latch, the daemon writes that value into the global
+/// offset (it replaces the global offset, it is never added on top of it).
+///
+/// - at least [`LEARN_MIN_TRACKS`] distinct tracks are needed;
+/// - only the last [`LEARN_MAX_TRACKS`] tracks are kept;
+/// - at least [`LEARN_MIN_TRACKS`] samples must sit within
+///   [`LEARN_COHERENCE_MS`] of the median, otherwise nothing is learned;
+/// - a median smaller than [`LEARN_MIN_MS`] is treated as noise (value zero,
+///   but still an active learned value);
+/// - the learned value is capped to ±[`LEARN_MAX_MS`] milliseconds.
+pub const LEARN_MIN_TRACKS: usize = 3;
+pub const LEARN_MAX_TRACKS: usize = 5;
+pub const LEARN_MAX_MS: i32 = 500;
+pub const LEARN_COHERENCE_MS: i32 = 150;
+pub const LEARN_MIN_MS: i32 = 10;
+pub const LEARN_MAX_SAMPLE_MS: i32 = 5_000;
+
+/// Manual global offset (ms) chosen by the user on one track.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackSample {
+    pub track: String,
+    pub value_ms: i32,
+}
+
+/// What was learned for one audio output.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LearnedOutput {
+    /// Per-track manual global offsets, oldest first (at most
+    /// [`LEARN_MAX_TRACKS`]).
+    #[serde(default)]
+    pub samples: Vec<TrackSample>,
+    /// Median value currently retained (ms, zero when not coherent).
+    #[serde(default)]
+    pub learned_ms: i32,
+    /// True when the samples are coherent enough to produce a learned value
+    /// (even when that value is zero after the noise floor).
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Learned output offsets, stored in `output-offsets.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutputLearning {
+    #[serde(default)]
+    pub outputs: HashMap<String, LearnedOutput>,
+}
+
+fn median(values: &[i32]) -> i32 {
+    let n = values.len();
+    if n == 0 {
+        return 0;
+    }
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        ((values[n / 2 - 1] as i64 + values[n / 2] as i64) / 2) as i32
+    }
+}
+
+/// Median learned value and whether the samples are coherent enough to learn
+/// anything.
+fn compute_learned(samples: &[TrackSample]) -> (i32, bool) {
+    if samples.len() < LEARN_MIN_TRACKS {
+        return (0, false);
+    }
+    let mut values: Vec<i32> = samples.iter().map(|s| s.value_ms).collect();
+    values.sort_unstable();
+    let med = median(&values);
+    let coherent = values
+        .iter()
+        .filter(|v| (**v - med).abs() <= LEARN_COHERENCE_MS)
+        .count();
+    if coherent < LEARN_MIN_TRACKS {
+        return (0, false);
+    }
+    let value = if med.abs() < LEARN_MIN_MS {
+        0
+    } else {
+        med.clamp(-LEARN_MAX_MS, LEARN_MAX_MS)
+    };
+    (value, true)
+}
+
+impl OutputLearning {
+    pub fn load(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut store: Self = serde_json::from_str(&text).unwrap_or_else(|e| {
+            tracing::warn!("décalages appris illisibles : {e}");
+            Self::default()
+        });
+        // Recompute the derived fields from the samples so a hand-edited or
+        // partially written file can never inject an inconsistent value.
+        for entry in store.outputs.values_mut() {
+            if entry.samples.len() > LEARN_MAX_TRACKS {
+                let drop = entry.samples.len() - LEARN_MAX_TRACKS;
+                entry.samples.drain(0..drop);
+            }
+            let (learned_ms, active) = compute_learned(&entry.samples);
+            entry.learned_ms = learned_ms;
+            entry.active = active;
+        }
+        store
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn learned_for(&self, output: &str) -> i32 {
+        self.outputs
+            .get(output.trim())
+            .map(|o| o.learned_ms)
+            .unwrap_or(0)
+    }
+
+    /// Learned global offset for `output`, when at least
+    /// [`LEARN_MIN_TRACKS`] coherent tracks were observed. `Some(0)` is a
+    /// valid learned value (the samples agree on no manual offset).
+    pub fn learned_value_for(&self, output: &str) -> Option<i32> {
+        self.outputs
+            .get(output.trim())
+            .filter(|o| o.active)
+            .map(|o| o.learned_ms)
+    }
+
+    pub fn tracks_for(&self, output: &str) -> usize {
+        self.outputs
+            .get(output.trim())
+            .map(|o| o.samples.len())
+            .unwrap_or(0)
+    }
+
+    pub fn samples_for(&self, output: &str) -> &[TrackSample] {
+        self.outputs
+            .get(output.trim())
+            .map(|o| o.samples.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Record the manual global offset `value_ms` chosen by the user on
+    /// `track` for `output`. A later change on the same track replaces the
+    /// sample instead of accumulating it. Zero is a valid value. Returns the
+    /// learned value after the update.
+    pub fn record(&mut self, output: &str, track: &str, value_ms: i32) -> i32 {
+        let output = output.trim();
+        let track = track.trim();
+        if output.is_empty() || track.is_empty() {
+            return self.learned_for(output);
+        }
+        let value = value_ms.clamp(-LEARN_MAX_SAMPLE_MS, LEARN_MAX_SAMPLE_MS);
+        let entry = self.outputs.entry(output.to_string()).or_default();
+        if let Some(sample) = entry.samples.iter_mut().find(|s| s.track == track) {
+            sample.value_ms = value;
+        } else {
+            entry.samples.push(TrackSample {
+                track: track.to_string(),
+                value_ms: value,
+            });
+            if entry.samples.len() > LEARN_MAX_TRACKS {
+                let drop = entry.samples.len() - LEARN_MAX_TRACKS;
+                entry.samples.drain(0..drop);
+            }
+        }
+        let (learned_ms, active) = compute_learned(&entry.samples);
+        entry.learned_ms = learned_ms;
+        entry.active = active;
+        entry.learned_ms
+    }
+
+    /// Drop the sample of `track` on `output` (used when a per-track offset is
+    /// set: the track correction is track-specific and must not be learned).
+    /// Returns true when a sample was removed.
+    pub fn remove_track(&mut self, output: &str, track: &str) -> bool {
+        let output = output.trim();
+        let track = track.trim();
+        let Some(entry) = self.outputs.get_mut(output) else {
+            return false;
+        };
+        let before = entry.samples.len();
+        entry.samples.retain(|s| s.track != track);
+        if entry.samples.len() == before {
+            return false;
+        }
+        if entry.samples.is_empty() {
+            self.outputs.remove(output);
+        } else {
+            let (learned_ms, active) = compute_learned(&entry.samples);
+            entry.learned_ms = learned_ms;
+            entry.active = active;
+        }
+        true
+    }
+
+    /// Forget what was learned for one output. Returns true when an entry was
+    /// removed.
+    pub fn reset(&mut self, output: &str) -> bool {
+        self.outputs.remove(output.trim()).is_some()
+    }
+
+    /// Forget everything (all outputs).
+    pub fn clear(&mut self) {
+        self.outputs.clear();
+    }
+}
+
 /// Small helper to read/write opaque bytes as hex in JSON.
 pub fn bytes_to_hex_opt(bytes: &[u8]) -> String {
     hex_encode(bytes)
@@ -348,6 +567,125 @@ mod tests {
         let back = ChoiceStore::load(&path);
         assert!(matches!(back.get("t1"), Some(TrackChoice::NoLyrics)));
         assert!(matches!(back.get("t2"), Some(TrackChoice::File { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_learning_needs_three_coherent_tracks() {
+        let mut learn = OutputLearning::default();
+        assert_eq!(learn.learned_value_for("pipewire:sink"), None);
+        // Two tracks are not enough.
+        assert_eq!(learn.record("pipewire:sink", "t1", 40), 0);
+        assert_eq!(learn.record("pipewire:sink", "t2", 50), 0);
+        assert_eq!(learn.learned_value_for("pipewire:sink"), None);
+        // Third coherent track: median of 40, 50, 60.
+        assert_eq!(learn.record("pipewire:sink", "t3", 60), 50);
+        assert_eq!(learn.learned_value_for("pipewire:sink"), Some(50));
+        assert_eq!(learn.learned_for("pipewire:sink"), 50);
+        assert_eq!(learn.tracks_for("pipewire:sink"), 3);
+        // A later value on the same track replaces its sample.
+        assert_eq!(learn.record("pipewire:sink", "t3", 70), 50);
+        assert_eq!(learn.tracks_for("pipewire:sink"), 3);
+        assert_eq!(learn.samples_for("pipewire:sink")[2].value_ms, 70);
+        assert_eq!(learn.record("pipewire:sink", "t3", 60), 50);
+        // Other outputs are independent; zero is a valid manual offset.
+        assert_eq!(learn.learned_value_for("pipewire:other"), None);
+        learn.record("pipewire:other", "t1", 0);
+        learn.record("pipewire:other", "t2", 0);
+        assert_eq!(learn.learned_value_for("pipewire:other"), None);
+        learn.record("pipewire:other", "t3", 0);
+        assert_eq!(learn.learned_value_for("pipewire:other"), Some(0));
+        // Empty outputs or tracks are ignored.
+        assert_eq!(learn.record("", "t1", 50), 0);
+        assert_eq!(learn.record("pipewire:sink", "", 50), 50);
+        assert_eq!(learn.tracks_for("pipewire:sink"), 3);
+        assert!(learn.reset("pipewire:sink"));
+        assert_eq!(learn.learned_value_for("pipewire:sink"), None);
+        assert_eq!(learn.learned_for("pipewire:sink"), 0);
+        assert!(!learn.reset("pipewire:sink"));
+        learn.clear();
+        assert_eq!(learn.learned_value_for("pipewire:other"), None);
+    }
+
+    #[test]
+    fn output_learning_rejects_noise_incoherent_caps_and_removes_tracks() {
+        let mut learn = OutputLearning::default();
+        // Small values are coherent but collapse to zero after the noise floor.
+        for (i, v) in [4, 6, 8].iter().enumerate() {
+            learn.record("o", &format!("n{i}"), *v);
+        }
+        assert_eq!(learn.learned_value_for("o"), Some(0));
+        assert_eq!(learn.learned_for("o"), 0);
+        // Incoherent tracks: nothing learned.
+        learn.clear();
+        learn.record("o", "a", 300);
+        learn.record("o", "b", -200);
+        learn.record("o", "c", 20);
+        assert_eq!(learn.learned_value_for("o"), None);
+        // The median is capped to ±500 ms.
+        learn.clear();
+        learn.record("o", "a", 700);
+        learn.record("o", "b", 800);
+        learn.record("o", "c", 900);
+        assert_eq!(learn.learned_value_for("o"), Some(LEARN_MAX_MS));
+        learn.clear();
+        learn.record("o", "a", -700);
+        learn.record("o", "b", -800);
+        learn.record("o", "c", -900);
+        assert_eq!(learn.learned_value_for("o"), Some(-LEARN_MAX_MS));
+        // Only the last five tracks are kept.
+        learn.clear();
+        learn.record("o", "a", 100);
+        learn.record("o", "b", 100);
+        learn.record("o", "c", 100);
+        assert_eq!(learn.learned_value_for("o"), Some(100));
+        learn.record("o", "d", 1);
+        learn.record("o", "e", 2);
+        learn.record("o", "f", 3);
+        assert_eq!(learn.tracks_for("o"), LEARN_MAX_TRACKS);
+        assert_eq!(learn.samples_for("o")[0].track, "b");
+        // Samples b=100, c=100, d=1, e=2, f=3: median 3 -> noise floor,
+        // still an active zero learned value.
+        assert_eq!(learn.learned_value_for("o"), Some(0));
+        // Removing a track recomputes the median (or clears the entry).
+        assert!(learn.remove_track("o", "c"));
+        assert_eq!(learn.tracks_for("o"), 4);
+        assert!(!learn.remove_track("o", "c"));
+        assert!(learn.remove_track("o", "b"));
+        assert_eq!(learn.learned_value_for("o"), Some(0));
+        assert!(learn.remove_track("o", "d"));
+        assert_eq!(learn.learned_value_for("o"), None);
+        assert!(learn.remove_track("o", "e"));
+        assert!(learn.remove_track("o", "f"));
+        assert!(!learn.remove_track("o", "f"));
+        assert_eq!(learn.tracks_for("o"), 0);
+    }
+
+    #[test]
+    fn output_learning_persists_and_tolerates_corruption() {
+        let dir = std::env::temp_dir().join(format!("overlayrics-learn-{}", std::process::id()));
+        let path = dir.join("output-offsets.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut learn = OutputLearning::load(&path);
+        learn.record("pipewire:sink", "t1", 45);
+        learn.record("pipewire:sink", "t2", 55);
+        learn.record("pipewire:sink", "t3", 50);
+        learn.save(&path).unwrap();
+        let back = OutputLearning::load(&path);
+        assert_eq!(back.learned_value_for("pipewire:sink"), Some(50));
+        assert_eq!(back.tracks_for("pipewire:sink"), 3);
+        assert_eq!(back.samples_for("pipewire:sink")[2].value_ms, 50);
+        // Derived fields are recomputed from the samples on load.
+        std::fs::write(
+            &path,
+            r#"{"outputs":{"o":{"learned_ms":999,"samples":[{"track":"a","value_ms":40},{"track":"b","value_ms":50},{"track":"c","value_ms":60}]}}}"#,
+        )
+        .unwrap();
+        let rebuilt = OutputLearning::load(&path);
+        assert_eq!(rebuilt.learned_value_for("o"), Some(50));
+        std::fs::write(&path, "{broken").unwrap();
+        let broken = OutputLearning::load(&path);
+        assert_eq!(broken.learned_value_for("pipewire:sink"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

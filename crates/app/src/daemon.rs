@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use image::RgbaImage;
-use overlayrics_core::cache::{ChoiceStore, LyricsCache, OffsetStore, TrackChoice};
+use overlayrics_core::cache::{ChoiceStore, LyricsCache, OffsetStore, OutputLearning, TrackChoice};
 use overlayrics_core::clean::clean_title;
 use overlayrics_core::clock::{Monotonic, SyncClock, TimeSource};
 use overlayrics_core::config::{Config, ShortcutsConfig};
@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::ipc::Subscribers;
 use crate::media::{MediaPlayer, MediaSnapshot};
-use crate::output::{OutputLatency, PipeWireOutput};
+use crate::output::{OutputLatency, PipeWireGraph};
 use crate::update::{self, ReleaseInfo, UpdateEvent};
 
 /// Events processed by the daemon/overlay event loop.
@@ -34,8 +34,8 @@ pub enum AppEvent {
         responder: oneshot::Sender<Reply>,
     },
     Media(MediaSnapshot),
-    /// Updated PipeWire default sink latency (sent when it changes).
-    PipeWire(Option<PipeWireOutput>),
+    /// Updated PipeWire audio graph (sent when it changes).
+    PipeWire(Option<PipeWireGraph>),
     FetchDone {
         generation: u64,
         key: String,
@@ -73,6 +73,10 @@ pub struct Daemon {
     pub output: OutputLatency,
     /// Automatic output offset currently applied to the lyric time (ms).
     pub auto_applied_ms: i32,
+    /// Learned residual offset applied on top of `auto_applied_ms` (ms).
+    pub learned_applied_ms: i32,
+    /// Per-output learning of manual corrections (`output-offsets.json`).
+    pub learning: OutputLearning,
     /// Latest computed automatic offset target and its source identifier.
     auto_target_ms: i32,
     auto_source: String,
@@ -151,6 +155,7 @@ impl Daemon {
         let cache = LyricsCache::new(&paths);
         let choices = ChoiceStore::load(&paths.choices_file);
         let offsets = OffsetStore::load(&paths.offsets_file);
+        let learning = OutputLearning::load(&paths.output_offsets_file);
         let provider = Arc::new(ProviderCtx::new(cfg.sources.betterlyrics_api_key.clone()));
         let palette = Palette::better_lyrics();
         let autostart_installed = paths.autostart_file().exists();
@@ -160,6 +165,8 @@ impl Daemon {
             clock: SyncClock::new(),
             output: OutputLatency::default(),
             auto_applied_ms: 0,
+            learned_applied_ms: 0,
+            learning,
             auto_target_ms: 0,
             auto_source: String::new(),
             players: Vec::new(),
@@ -316,12 +323,24 @@ impl Daemon {
 
     pub fn lyric_time_ms(&self) -> u64 {
         let now = now_ns();
+        // The learned offset is written into `cfg.overlay.offset_ms` at latch
+        // time, so it is never added a second time here.
         let track = self
             .offsets
             .get(&self.track_key)
             .saturating_add(self.auto_applied_ms);
         self.clock
             .lyric_time_ms(now, self.cfg.overlay.offset_ms, track)
+    }
+
+    /// Audio output key used for learning: the active output when a track is
+    /// latched, otherwise the output that would be used now (so the learned
+    /// value can still be shown and forgotten while stopped).
+    fn learned_output_key(&self) -> String {
+        if !self.auto_source.is_empty() {
+            return self.auto_source.clone();
+        }
+        self.output.effective(self.bluez_player_selected()).1
     }
 
     /// Visibility after applying the hide-on-pause / hide-without-lyrics rules.
@@ -363,6 +382,7 @@ impl Daemon {
     pub fn snapshot(&self) -> StateSnapshot {
         let now = now_ns();
         let raw_pos = self.clock.raw_ms(now);
+        let learned_key = self.learned_output_key();
         StateSnapshot {
             track: self.track.as_ref().map(|t| TrackView {
                 title: t.title.clone(),
@@ -392,6 +412,8 @@ impl Daemon {
             config: self.cfg.clone(),
             per_track_offset_ms: self.offsets.get(&self.track_key),
             auto_offset_ms: self.auto_applied_ms,
+            learned_offset_ms: self.learned_applied_ms,
+            learned_tracks: self.learning.tracks_for(&learned_key),
             visible: self.visible,
             edit_mode: self.edit_mode,
             overlay_error: self.overlay_error.clone(),
@@ -504,6 +526,7 @@ impl Daemon {
             // No player at all: clear everything.
             self.players = players;
             self.selected_player = None;
+            self.output.resolve_routed(None);
             if self.track.is_some() {
                 self.clear_track();
             }
@@ -518,6 +541,7 @@ impl Daemon {
         let new_track = new_key != old_key || old_selected.as_deref() != Some(player.id.as_str());
         self.players = players;
         self.selected_player = Some(player.id.clone());
+        self.output.resolve_routed(Some(player.id.as_str()));
         let old_playing = self.playing;
         self.playing = player.is_playing();
 
@@ -536,7 +560,7 @@ impl Daemon {
                 player.is_playing(),
             );
             self.clock.set_rate(now, player.rate);
-            self.relatch_auto_offset();
+            self.relatch_auto_offset(true);
             self.start_track_flow();
             return true;
         }
@@ -547,13 +571,15 @@ impl Daemon {
         self.clock.set_rate(now, player.rate);
         self.clock.report_position(now, player.position_ms);
         if old_playing != self.playing {
-            // Pause or resume: the output may have changed meanwhile.
-            self.relatch_auto_offset();
+            // Pause or resume: the output may have changed meanwhile. A
+            // learned value is only written into the global offset when the
+            // output actually changed, so a pause never undoes a manual nudge.
+            self.relatch_auto_offset(false);
         } else {
             let source = self.refresh_auto_target();
             if source != self.auto_source {
                 // Output device changed mid-track (e.g. speakers -> headset).
-                self.relatch_auto_offset();
+                self.relatch_auto_offset(true);
             }
         }
         if let Some(t) = self.track.as_mut() {
@@ -628,52 +654,165 @@ impl Daemon {
         source
     }
 
-    /// Latch the automatic offset into the lyric time. Called at track start,
-    /// on pause/resume, when the output device changes and when the option is
-    /// toggled, so the lyrics never shift in the middle of a line.
-    fn relatch_auto_offset(&mut self) {
+    /// Latch the automatic offset into the lyric time and, when `apply_learned`
+    /// is true or the real output changed, write the learned manual offset of
+    /// that output into the global offset. The learned value REPLACES the
+    /// global offset (it is the manual offset tuned for this output), it is
+    /// never added on top of it. Called at track start (applies the learned
+    /// value), on pause/resume (only if the output changed), when the output
+    /// device or the player's real sink changes and when the option is toggled.
+    fn relatch_auto_offset(&mut self, apply_learned: bool) {
         let source = self.refresh_auto_target();
         let target = self.auto_target_ms;
-        if target != self.auto_applied_ms || source != self.auto_source {
+        let source_changed = source != self.auto_source;
+        let learned = if self.cfg.overlay.auto_offset && !source.is_empty() {
+            self.learning.learned_value_for(&source)
+        } else {
+            None
+        };
+        if let Some(value) = learned {
+            if apply_learned || source_changed {
+                let value = value.clamp(-60_000, 60_000);
+                if self.cfg.overlay.offset_ms != value {
+                    tracing::info!(
+                        previous_global_ms = self.cfg.overlay.offset_ms,
+                        global_ms = value,
+                        source = %source,
+                        "décalage appris reporté dans le décalage global"
+                    );
+                    self.cfg.overlay.offset_ms = value;
+                    self.save_cfg();
+                }
+            }
+        }
+        let learned_ms = learned.unwrap_or(0);
+        if target != self.auto_applied_ms || learned_ms != self.learned_applied_ms || source_changed
+        {
             tracing::info!(
                 previous_ms = self.auto_applied_ms,
                 applied_ms = target,
+                previous_learned_ms = self.learned_applied_ms,
+                learned_ms,
                 source = %source,
                 "décalage automatique de la sortie"
             );
             self.auto_applied_ms = target;
+            self.learned_applied_ms = learned_ms;
             self.auto_source = source;
         }
     }
 
-    /// New PipeWire default sink latency. Returns true when the applied
-    /// automatic offset changed.
-    pub fn handle_pipewire_output(&mut self, pw: Option<PipeWireOutput>) -> bool {
-        if self.output.pipewire == pw {
+    /// Remember the manual global offset value chosen by the user on the
+    /// current track for the current audio output. Per-track offsets are
+    /// ignored (the correction is track-specific), as are changes without a
+    /// track or without a known audio output. The learned value is applied at
+    /// the next latch (track start, output/player change, option toggle),
+    /// never in the middle of the correction.
+    fn record_manual_correction(&mut self, previous_global_ms: i32) {
+        let value = self.cfg.overlay.offset_ms;
+        if value == previous_global_ms || self.track.is_none() || self.track_key.is_empty() {
+            return;
+        }
+        if !self.cfg.overlay.auto_offset || self.offsets.get(&self.track_key) != 0 {
+            return;
+        }
+        let output = self.learned_output_key();
+        if output.is_empty() {
+            return;
+        }
+        let before = self.learning.learned_value_for(&output);
+        let after = self.learning.record(&output, &self.track_key, value);
+        if let Err(e) = self.learning.save(&self.paths.output_offsets_file) {
+            tracing::warn!("écriture des décalages appris impossible : {e}");
+        }
+        let active = self.learning.learned_value_for(&output);
+        tracing::info!(
+            output = %output,
+            value_ms = value,
+            learned_ms = after,
+            active = active.is_some(),
+            tracks = self.learning.tracks_for(&output),
+            "correction manuelle enregistrée"
+        );
+        if active != before {
+            tracing::info!(
+                previous_ms = before,
+                learned_ms = after,
+                "décalage appris mis à jour"
+            );
+        }
+    }
+
+    /// A per-track offset was set: the track correction is track-specific, so
+    /// its sample is removed from the learning for the current output.
+    fn forget_current_track_sample(&mut self) {
+        if self.track.is_none() || self.track_key.is_empty() {
+            return;
+        }
+        let output = self.learned_output_key();
+        if output.is_empty() {
+            return;
+        }
+        let key = self.track_key.clone();
+        if self.learning.remove_track(&output, &key) {
+            if let Err(e) = self.learning.save(&self.paths.output_offsets_file) {
+                tracing::warn!("écriture des décalages appris impossible : {e}");
+            }
+            tracing::info!(
+                output = %output,
+                track = %key,
+                learned_ms = self.learning.learned_for(&output),
+                "échantillon d'apprentissage retiré (décalage par morceau)"
+            );
+            self.relatch_auto_offset(false);
+        }
+    }
+
+    /// New PipeWire audio graph (default sink, sinks and player streams).
+    /// Returns true when the applied automatic or learned offset changed.
+    pub fn handle_pipewire_output(&mut self, graph: Option<PipeWireGraph>) -> bool {
+        if self.output.graph == graph {
             return false;
         }
-        match &pw {
-            Some(p) => tracing::info!(
-                sink = %p.sink,
-                latency_ms = p.latency_ms,
-                bluetooth = p.bluetooth,
-                "latence de la sortie PipeWire"
-            ),
+        match &graph {
+            Some(g) => {
+                if let Some(p) = &g.default_output {
+                    tracing::info!(
+                        sink = %p.sink,
+                        latency_ms = p.latency_ms,
+                        bluetooth = p.bluetooth,
+                        streams = g.streams.len(),
+                        "latence de la sortie PipeWire"
+                    );
+                }
+            }
             None => tracing::info!("latence PipeWire indisponible"),
         }
-        self.output.pipewire = pw;
-        let before = self.auto_applied_ms;
+        self.output.pipewire = graph.as_ref().and_then(|g| g.default_output.clone());
+        self.output.graph = graph;
+        self.output.resolve_routed(self.selected_player.as_deref());
+        if let Some(p) = &self.output.routed {
+            tracing::info!(
+                sink = %p.sink,
+                label = %p.label,
+                latency_ms = p.latency_ms,
+                player = ?self.selected_player,
+                "sortie réelle du lecteur"
+            );
+        }
+        let before = (self.auto_applied_ms, self.learned_applied_ms);
         let source = self.refresh_auto_target();
         if self.track.is_some() && source != self.auto_source {
-            self.relatch_auto_offset();
+            self.relatch_auto_offset(true);
         }
-        self.auto_applied_ms != before
+        (self.auto_applied_ms, self.learned_applied_ms) != before
     }
 
     fn clear_track(&mut self) {
         self.track = None;
         self.track_key.clear();
         self.auto_applied_ms = 0;
+        self.learned_applied_ms = 0;
         self.auto_target_ms = 0;
         self.auto_source.clear();
         self.lyrics = None;
@@ -973,11 +1112,15 @@ impl Daemon {
         &mut self,
         old_shortcuts: &ShortcutsConfig,
         old_auto_offset: bool,
+        old_offset_ms: i32,
     ) {
         self.cfg.sanitize();
         self.save_cfg();
+        // Record the user's change first: toggling the option may write a
+        // learned value into the global offset, which is not a manual change.
+        self.record_manual_correction(old_offset_ms);
         if old_auto_offset != self.cfg.overlay.auto_offset {
-            self.relatch_auto_offset();
+            self.relatch_auto_offset(true);
         }
         if self.provider.api_key != self.cfg.sources.betterlyrics_api_key.trim() {
             self.provider = Arc::new(ProviderCtx::new(
@@ -999,9 +1142,10 @@ impl Daemon {
     pub fn apply_edit_config(&mut self, mut cfg: Config) {
         let old_shortcuts = self.cfg.shortcuts.clone();
         let old_auto_offset = self.cfg.overlay.auto_offset;
+        let old_offset_ms = self.cfg.overlay.offset_ms;
         cfg.sanitize();
         self.cfg = cfg;
-        self.apply_config_side_effects(&old_shortcuts, old_auto_offset);
+        self.apply_config_side_effects(&old_shortcuts, old_auto_offset, old_offset_ms);
     }
 
     fn set_style(&mut self, style: overlayrics_core::config::Style) {
@@ -1038,6 +1182,7 @@ impl Daemon {
     }
 
     fn diagnostics(&self) -> serde_json::Value {
+        let learned_key = self.learned_output_key();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "gpu": self.gpu,
@@ -1070,6 +1215,32 @@ impl Daemon {
                     "latency_ms": p.latency_ms,
                     "bluetooth": p.bluetooth,
                 })),
+                "routed": self.output.routed.as_ref().map(|p| json!({
+                    "sink": p.sink,
+                    "label": p.label,
+                    "latency_ms": p.latency_ms,
+                    "bluetooth": p.bluetooth,
+                })),
+                "streams": self.output.graph.as_ref().map(|g| json!(g
+                    .streams
+                    .iter()
+                    .map(|s| json!({
+                        "node": s.node,
+                        "app": s.app,
+                        "binary": s.binary,
+                        "state": s.state,
+                        "sink": s.sink,
+                    }))
+                    .collect::<Vec<_>>())),
+            },
+            "learned": {
+                "output": &learned_key,
+                "applied_ms": self.learned_applied_ms,
+                "ms": self.learning.learned_for(&learned_key),
+                "active": self.learning.learned_value_for(&learned_key).is_some(),
+                "tracks": self.learning.tracks_for(&learned_key),
+                "samples": self.learning.samples_for(&learned_key),
+                "note": "valeur reportée dans le décalage global au recalage, jamais ajoutée en plus",
             },
             "cache": self.cache.stats(),
             "players": self.player_infos(),
@@ -1113,14 +1284,17 @@ impl Daemon {
                 Reply::ok(None)
             }
             Command::Offset { delta_ms } => {
-                self.cfg.overlay.offset_ms =
-                    (self.cfg.overlay.offset_ms + delta_ms).clamp(-60_000, 60_000);
+                let before = self.cfg.overlay.offset_ms;
+                self.cfg.overlay.offset_ms = (before + delta_ms).clamp(-60_000, 60_000);
                 self.save_cfg();
+                self.record_manual_correction(before);
                 Reply::ok_data(None, json!({ "offset_ms": self.cfg.overlay.offset_ms }))
             }
             Command::SetOffset { ms } => {
+                let before = self.cfg.overlay.offset_ms;
                 self.cfg.overlay.offset_ms = ms.clamp(-60_000, 60_000);
                 self.save_cfg();
+                self.record_manual_correction(before);
                 Reply::ok_data(None, json!({ "offset_ms": self.cfg.overlay.offset_ms }))
             }
             Command::TrackOffset { delta_ms } => {
@@ -1129,6 +1303,9 @@ impl Daemon {
                 }
                 let v = self.offsets.add(&self.track_key, delta_ms);
                 self.save_offsets();
+                if v != 0 {
+                    self.forget_current_track_sample();
+                }
                 Reply::ok_data(None, json!({ "track_offset_ms": v }))
             }
             Command::SetTrackOffset { ms } => {
@@ -1137,6 +1314,9 @@ impl Daemon {
                 }
                 let v = self.offsets.set(&self.track_key, ms.clamp(-60_000, 60_000));
                 self.save_offsets();
+                if v != 0 {
+                    self.forget_current_track_sample();
+                }
                 Reply::ok_data(None, json!({ "track_offset_ms": v }))
             }
             Command::ResetTrackOffset => {
@@ -1146,6 +1326,28 @@ impl Daemon {
                 self.offsets.reset(&self.track_key);
                 self.save_offsets();
                 Reply::ok_data(None, json!({ "track_offset_ms": 0 }))
+            }
+            Command::ResetLearnedOffset { all } => {
+                if all {
+                    self.learning.clear();
+                } else {
+                    let output = self.learned_output_key();
+                    if output.is_empty() {
+                        return Reply::err(None, "aucune sortie audio connue");
+                    }
+                    self.learning.reset(&output);
+                }
+                if let Err(e) = self.learning.save(&self.paths.output_offsets_file) {
+                    tracing::warn!("écriture des décalages appris impossible : {e}");
+                }
+                // Forget the learned value only: the current global offset is
+                // kept as it is (no jump while a track is playing).
+                if self.track.is_some() {
+                    self.relatch_auto_offset(false);
+                } else {
+                    self.learned_applied_ms = 0;
+                }
+                Reply::ok_data(None, json!({ "learned_ms": 0, "all": all }))
             }
             Command::StyleNext => {
                 let next = self.cfg.general.style.next();
@@ -1322,8 +1524,9 @@ impl Daemon {
             Command::SetConfig { config } => {
                 let old_shortcuts = self.cfg.shortcuts.clone();
                 let old_auto_offset = self.cfg.overlay.auto_offset;
+                let old_offset_ms = self.cfg.overlay.offset_ms;
                 self.cfg = *config;
-                self.apply_config_side_effects(&old_shortcuts, old_auto_offset);
+                self.apply_config_side_effects(&old_shortcuts, old_auto_offset, old_offset_ms);
                 Reply::ok(None)
             }
             Command::ClearCache => {
@@ -1422,4 +1625,257 @@ pub fn summary_line(snapshot: &StateSnapshot) -> String {
         "masqué"
     };
     format!("{track} · {state} · paroles : {lyrics} · {vis}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::parse_pw_graph;
+    use std::sync::Mutex;
+
+    const GRAPH: &str = r#"[
+      {"id": 0, "type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "default"},
+       "metadata": [{"key": "default.audio.sink", "value": {"name": "alsa_output.speakers"}}]},
+      {"id": 40, "type": "PipeWire:Interface:Node",
+       "info": {"state": "running",
+                "props": {"node.name": "alsa_output.speakers", "media.class": "Audio/Sink", "node.description": "Speakers"},
+                "params": {"Latency": [{"direction": "Input", "maxNs": 3000000}]}}},
+      {"id": 41, "type": "PipeWire:Interface:Node",
+       "info": {"state": "running",
+                "props": {"node.name": "alsa_output.headset", "media.class": "Audio/Sink", "node.description": "USB Headset"},
+                "params": {"Latency": [{"direction": "Input", "maxNs": 24000000}]}}},
+      {"id": 60, "type": "PipeWire:Interface:Node",
+       "info": {"state": "running",
+                "props": {"node.name": "firefox", "media.class": "Stream/Output/Audio", "application.name": "Firefox", "application.process.binary": "firefox"}}},
+      {"id": 81, "type": "PipeWire:Interface:Link",
+       "info": {"output-node-id": 60, "input-node-id": 41, "state": "active"}}
+    ]"#;
+
+    fn test_daemon(tag: &str) -> (Daemon, tokio::runtime::Runtime) {
+        let root =
+            std::env::temp_dir().join(format!("overlayrics-daemon-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::env::set_var("OVERLAYRICS_CONFIG_DIR", root.join("config"));
+        std::env::set_var("OVERLAYRICS_CACHE_DIR", root.join("cache"));
+        std::env::set_var("XDG_RUNTIME_DIR", root.join("run"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, _rx) = calloop::channel::channel();
+        let subscribers: crate::ipc::Subscribers = Arc::new(Mutex::new(Vec::new()));
+        let (shortcuts_tx, _shortcuts_rx) = mpsc::unbounded_channel();
+        let daemon = Daemon::new(tx, rt.handle().clone(), subscribers, shortcuts_tx);
+        (daemon, rt)
+    }
+
+    fn set_track(d: &mut Daemon, key: &str) {
+        d.track_key = key.to_string();
+        d.track = Some(TrackInfo {
+            title: key.to_string(),
+            ..Default::default()
+        });
+        d.clock.reset_track(now_ns(), 0, Some(180_000), true);
+    }
+
+    #[test]
+    fn pipewire_route_follows_player_stream_and_falls_back() {
+        let (mut d, _rt) = test_daemon("route");
+        d.cfg.overlay.auto_offset = true;
+        d.selected_player = Some("mpris:org.mpris.MediaPlayer2.firefox".into());
+        set_track(&mut d, "track-1");
+        d.handle_pipewire_output(Some(parse_pw_graph(GRAPH).unwrap()));
+        // Firefox's stream is linked to the headset (24 ms), not the default
+        // speakers (3 ms).
+        assert_eq!(d.auto_applied_ms, 24);
+        assert_eq!(d.auto_source, "pipewire:alsa_output.headset");
+        assert_eq!(
+            d.output.routed.as_ref().unwrap().sink,
+            "alsa_output.headset"
+        );
+        // A player with no matching stream keeps the default sink.
+        d.selected_player = Some("mpris:org.mpris.MediaPlayer2.vlc".into());
+        d.output.resolve_routed(d.selected_player.as_deref());
+        d.relatch_auto_offset(true);
+        assert_eq!(d.auto_applied_ms, 3);
+        assert_eq!(d.auto_source, "pipewire:alsa_output.speakers");
+        // BlueZ player: default sink (BlueZ handles its own delay).
+        d.selected_player = Some("bluez:/org/bluez/hci0/dev_AA".into());
+        d.output.resolve_routed(d.selected_player.as_deref());
+        d.relatch_auto_offset(true);
+        assert_eq!(d.auto_applied_ms, 3);
+        let _ = std::fs::remove_dir_all(d.paths.config_dir.parent().unwrap());
+    }
+
+    const HEADSET: &str = "pipewire:alsa_output.headset";
+
+    #[test]
+    fn learned_global_offset_replaces_global_at_latch_without_double_count() {
+        let (mut d, _rt) = test_daemon("learn");
+        d.cfg.overlay.auto_offset = true;
+        d.selected_player = Some("mpris:org.mpris.MediaPlayer2.firefox".into());
+        d.handle_pipewire_output(Some(parse_pw_graph(GRAPH).unwrap()));
+
+        // Tracks 1-3: the user settles the global offset at 40, 50 and 60 ms
+        // (through SetOffset, the settings config path and SetConfig).
+        set_track(&mut d, "track-1");
+        d.relatch_auto_offset(true);
+        assert_eq!(d.auto_applied_ms, 24);
+        assert_eq!(d.learned_applied_ms, 0);
+        let reply = d.handle_command(Command::SetOffset { ms: 40 });
+        assert!(reply.ok);
+        assert_eq!(d.cfg.overlay.offset_ms, 40);
+        assert_eq!(d.learning.learned_value_for(HEADSET), None);
+
+        set_track(&mut d, "track-2");
+        d.relatch_auto_offset(true);
+        let mut cfg = d.cfg.clone();
+        cfg.overlay.offset_ms = 50;
+        d.apply_edit_config(cfg);
+        assert_eq!(d.cfg.overlay.offset_ms, 50);
+        assert_eq!(d.learning.tracks_for(HEADSET), 2);
+        assert_eq!(d.learning.learned_value_for(HEADSET), None);
+
+        set_track(&mut d, "track-3");
+        d.relatch_auto_offset(true);
+        let mut cfg = d.cfg.clone();
+        cfg.overlay.offset_ms = 60;
+        let reply = d.handle_command(Command::SetConfig {
+            config: Box::new(cfg),
+        });
+        assert!(reply.ok);
+        assert_eq!(d.cfg.overlay.offset_ms, 60);
+        assert_eq!(d.learning.tracks_for(HEADSET), 3);
+        // Median of 40, 50, 60: +50 ms, but nothing is re-applied mid-track.
+        assert_eq!(d.learning.learned_value_for(HEADSET), Some(50));
+        assert_eq!(d.learned_applied_ms, 0);
+        let last = d.learning.samples_for(HEADSET).last().unwrap();
+        assert_eq!(last.track, "track-3");
+        assert_eq!(last.value_ms, 60);
+
+        // Track 4 start: the learned value is WRITTEN INTO the global offset
+        // (60 -> 50), not added on top of it. The total shift stays
+        // auto + global = 24 + 50 = 74 ms, never 24 + 60 + 50.
+        set_track(&mut d, "track-4");
+        d.relatch_auto_offset(true);
+        assert_eq!(d.cfg.overlay.offset_ms, 50);
+        assert_eq!(d.auto_applied_ms, 24);
+        assert_eq!(d.learned_applied_ms, 50);
+        let at = now_ns();
+        let total_now = d.clock.lyric_time_ms(at, d.cfg.overlay.offset_ms, 24);
+        let total_expected = d.clock.lyric_time_ms(at, 74, 0);
+        assert!(total_now.abs_diff(total_expected) <= 1);
+        let snap = d.snapshot();
+        assert_eq!(snap.auto_offset_ms, 24);
+        assert_eq!(snap.learned_offset_ms, 50);
+        assert_eq!(snap.learned_tracks, 3);
+
+        // A manual nudge stays latched through pause/resume on the same
+        // output; the learned model updates in the background (40, 50, 60,
+        // 75 -> median 55) without overwriting the current global offset.
+        let reply = d.handle_command(Command::Offset { delta_ms: 25 });
+        assert!(reply.ok);
+        assert_eq!(d.cfg.overlay.offset_ms, 75);
+        assert_eq!(d.learning.learned_value_for(HEADSET), Some(55));
+        d.relatch_auto_offset(false);
+        assert_eq!(d.cfg.overlay.offset_ms, 75);
+        assert_eq!(d.learned_applied_ms, 55);
+
+        // Next track start latches the new median (55) into the global offset.
+        set_track(&mut d, "track-5");
+        d.relatch_auto_offset(true);
+        assert_eq!(d.cfg.overlay.offset_ms, 55);
+        assert_eq!(d.learned_applied_ms, 55);
+
+        // A per-track offset is track-specific: global changes are not
+        // learned while it is set...
+        let reply = d.handle_command(Command::SetTrackOffset { ms: 30 });
+        assert!(reply.ok);
+        let reply = d.handle_command(Command::Offset { delta_ms: 100 });
+        assert!(reply.ok);
+        assert_eq!(d.cfg.overlay.offset_ms, 155);
+        assert_eq!(d.learning.tracks_for(HEADSET), 4);
+        d.offsets.reset("track-5");
+
+        // ...and a sample already recorded for a track is dropped when a
+        // per-track offset is set on that same track.
+        set_track(&mut d, "track-6");
+        d.relatch_auto_offset(true);
+        assert_eq!(d.cfg.overlay.offset_ms, 55);
+        let reply = d.handle_command(Command::Offset { delta_ms: 5 });
+        assert!(reply.ok);
+        assert_eq!(d.learning.tracks_for(HEADSET), 5);
+        assert!(d
+            .learning
+            .samples_for(HEADSET)
+            .iter()
+            .any(|s| s.track == "track-6"));
+        let reply = d.handle_command(Command::SetTrackOffset { ms: -20 });
+        assert!(reply.ok);
+        assert_eq!(d.learning.tracks_for(HEADSET), 4);
+        assert!(!d
+            .learning
+            .samples_for(HEADSET)
+            .iter()
+            .any(|s| s.track == "track-6"));
+
+        // Stopped: the stored tracks of the current output stay visible so
+        // the settings button can still forget the learned value.
+        d.clear_track();
+        let snap = d.snapshot();
+        assert_eq!(snap.learned_tracks, 4);
+        assert_eq!(snap.learned_offset_ms, 0);
+        let global_before = d.cfg.overlay.offset_ms;
+        let reply = d.handle_command(Command::ResetLearnedOffset { all: false });
+        assert!(reply.ok, "{:?}", reply.error);
+        assert_eq!(d.learning.learned_value_for(HEADSET), None);
+        assert_eq!(d.learned_applied_ms, 0);
+        // Forgetting keeps the current manual global offset.
+        assert_eq!(d.cfg.overlay.offset_ms, global_before);
+        assert!(
+            d.paths.output_offsets_file.exists(),
+            "le magasin vidé est enregistré"
+        );
+        let reply = d.handle_command(Command::ResetLearnedOffset { all: true });
+        assert!(reply.ok, "{:?}", reply.error);
+        let _ = std::fs::remove_dir_all(d.paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn learned_value_is_applied_per_output_when_the_player_changes() {
+        let (mut d, _rt) = test_daemon("outputs");
+        d.cfg.overlay.auto_offset = true;
+        d.selected_player = Some("mpris:org.mpris.MediaPlayer2.firefox".into());
+        d.handle_pipewire_output(Some(parse_pw_graph(GRAPH).unwrap()));
+        // Learn +50 ms on the headset (samples 40, 50, 60).
+        for (key, value) in [("h1", 40), ("h2", 50), ("h3", 60)] {
+            set_track(&mut d, key);
+            d.relatch_auto_offset(true);
+            let reply = d.handle_command(Command::SetOffset { ms: value });
+            assert!(reply.ok);
+        }
+        assert_eq!(d.learning.learned_value_for(HEADSET), Some(50));
+        // Switch to a player that falls back to the speakers (3 ms): no
+        // learned value for that output, so the global offset is untouched.
+        d.selected_player = Some("mpris:org.mpris.MediaPlayer2.vlc".into());
+        d.output.resolve_routed(d.selected_player.as_deref());
+        set_track(&mut d, "s1");
+        d.relatch_auto_offset(true);
+        assert_eq!(d.auto_applied_ms, 3);
+        assert_eq!(d.auto_source, "pipewire:alsa_output.speakers");
+        assert_eq!(d.learned_applied_ms, 0);
+        assert_eq!(d.cfg.overlay.offset_ms, 60);
+        // Back on the headset: the learned +50 ms replaces the global offset.
+        d.selected_player = Some("mpris:org.mpris.MediaPlayer2.firefox".into());
+        d.output.resolve_routed(d.selected_player.as_deref());
+        set_track(&mut d, "h4");
+        d.relatch_auto_offset(true);
+        assert_eq!(d.auto_applied_ms, 24);
+        assert_eq!(d.learned_applied_ms, 50);
+        assert_eq!(d.cfg.overlay.offset_ms, 50);
+        // The learned value is saved in the config and survives a reload.
+        let saved = Config::load(&d.paths.config_file).unwrap();
+        assert_eq!(saved.overlay.offset_ms, 50);
+        let _ = std::fs::remove_dir_all(d.paths.config_dir.parent().unwrap());
+    }
 }
