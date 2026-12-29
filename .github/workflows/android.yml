@@ -43,7 +43,10 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
+        with:
+          # v4 n'installe plus le paquet « tools », retiré du dépôt Android.
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
       - name: Déchiffrer la clé de signature (si fournie)
         if: env.KEYSTORE_B64 != ''
         run: |
@@ -92,7 +95,10 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
+        with:
+          # v4 n'installe plus le paquet « tools », retiré du dépôt Android.
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
       - name: Vérifier le tag ou la branche et la clé de signature
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
