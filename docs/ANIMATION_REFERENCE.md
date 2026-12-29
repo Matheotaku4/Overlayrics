@@ -1,233 +1,278 @@
-# Référence d'animation Better Lyrics (Overlayrics 0.6.0)
+# Référence d'animation Better Lyrics (Overlayrics 0.9.0)
 
-Ce document fixe la référence portée par le module `overlayrics-core::anim` et le
-rendu `overlayrics-render`. Chaque valeur du code est copiée d'une source épinglée,
-avec son fichier et sa ligne. Les écarts volontaires sont listés à la fin.
+Depuis la 0.9.0, Overlayrics ne réimplémente plus l'animation : il embarque le
+moteur Rust de Better Lyrics, `braccato-core-rs` (MIT), avec le thème par
+défaut compilé de l'extension (`Default.rics`). Le portage DOM/WAAPI
+`@braccato/core` 1.22.0 de la 0.6.0 (`overlayrics-core::anim`) et le dessin des
+paroles dans `scene.rs` sont supprimés.
+
+Correction : la version 2.0 de Braccato n'est **pas** un WASM fermé. Ses sources
+sont sur la branche `next` de `github.com/better-lyrics/braccato`
+(`packages/core-rs`), et l'extension Better Lyrics 3.2.0.3 dépend de
+`@braccato/core` 2.0 bêta.
 
 ## 1. Sources épinglées
 
-| Rôle | Dépôt / paquet | Version | Commit |
-|---|---|---|---|
-| Extension Better Lyrics (thème par défaut, `MaterialPulse.rics`) | `github.com/better-lyrics/better-lyrics` | `3.2.0.3` (le tag `v3.2.0.3` n'existe pas ; tag `v3.2.0.3-canary`) | `76e6475addd763ec7834ba63b13d483b908a0705` |
-| Moteur DOM / Web Animations (**référence portée**) | `@braccato/core`, paquet `packages/core` de `github.com/better-lyrics/braccato` | `1.22.0` | `b5b9571e7d8a8d72f705a38e18c285175c30b3ed` |
+| Élément | Source | Révision |
+| --- | --- | --- |
+| Moteur `braccato-core-rs` (MIT) | `github.com/better-lyrics/braccato`, branche `next`, paquet `packages/core-rs` | `b717f9328015572f1c9ad5ad36153a77984b9103` |
+| Thème `Default.rics` de l'extension | compilé avec `@braccato/theme-compiler` 0.1.0-beta.6, copié dans `crates/render/src/default-theme.json` | — |
+| Extension Better Lyrics (référence du thème) | `github.com/better-lyrics/better-lyrics` 3.2.0.3 | `76e6475addd763ec7834ba63b13d483b908a0705` |
 
-Le paquet npm `@braccato/core` `2.0.0-beta.39` est un moteur natif WebGPU/RICS
-fermé (WASM) : il n'est **pas** utilisé. Le portage suit uniquement le moteur
-**DOM / WAAPI de Braccato** (`packages/core` `1.22.0`) et le thème de l'extension
-Better Lyrics. Les constantes des deux générations ne sont jamais mélangées :
+La dépendance est déclarée dans `crates/render/Cargo.toml` :
 
-| Effet | Moteur DOM porté (`animationConfig.ts` / `variables.css`) | Renderer natif RICS (non porté) |
-|---|---|---|
-| Vague de lettres | pic `translateY(-0.06em)`, settle `translateY(-0.05em)`, emphasis `scale(1.08)`, rise/fall `ease-in-out` | lift `-0.05em` / settle `-0.02em`, `× 1.11` |
+```toml
+braccato-core-rs = { git = "https://github.com/better-lyrics/braccato.git", rev = "b717f9328015572f1c9ad5ad36153a77984b9103" }
+serde_json.workspace = true
+```
 
-Les chemins cités ci-dessous sont relatifs à la racine de `braccato`
-(`packages/core/src/…`) ou de `better-lyrics` (`tooling/fixtures/themes/…`).
+`rust-version` vaut **1.96** (exigé par `parley`). `Cargo.lock` épingle la même
+révision.
 
-## 2. Constantes et formules
+## 2. Adaptateur (`crates/render/src/bl.rs`)
 
-### 2.1 Échelle de ligne, fondus, couleurs
+- `to_braccato(&LyricsDoc) -> Vec<Lyric>` : une `Lyric` Braccato par ligne.
+  - Synchronisation mot à mot ou syllabe à syllabe (`SyncLevel::Word` /
+    `Syllable`) : `parts` reprend les `LyricPart` de chaque mot (temps de la
+    partie s'il est daté, temps du mot sinon), avec une espace ajoutée après
+    chaque mot sauf le dernier ; les chœurs (`background`) suivent avec
+    `is_background = true`. Une ligne sans partie garde son texte brut.
+  - Synchronisation par ligne ou texte simple : `parts = None`, le moteur anime
+    la ligne d'un bloc.
+  - `is_instrumental` reprend `LyricLine::is_instrumental()`, `agent` est
+    conservé.
+- `new_renderer_with(doc, fonts, size, font_px, host)` : construit le
+  `Renderer` Braccato (repris du document de consignes, étendu).
+  - `ThemeSource` = `include_str!("default-theme.json")`, puis
+    `select_for_display(sync, playing, fullscreen, taille_logique, false)`.
+  - `program.values["--blyrics-font-size"] = "<font_px>px"`.
+  - `build_song(&lyrics, &[], &Default::default(), &program.settings, Decorations { translations: true, romanizations: true })`.
+  - `Typesetter::new(fonts)` (ou `Typesetter::bundled()` sans police), puis
+    `Renderer::from_program(song, program, host, typesetter, size, false)`.
+  - `Host` : `mode = LayoutMode::Stage` pour le style Karaoké, `Scroll` pour
+    Défilement et Panneau latéral ; `root = 10 × échelle` ; `reduced_motion` ;
+    `playing` (mis à jour par `set_playing` à chaque image). `stage_scale` reste
+    à 1 : la taille de police est celle d'Overlayrics.
+- `font_stack(primary)` : famille choisie, puis Satoshi, Satoshi Variable,
+  Noto Sans, Noto Sans CJK JP/SC/TC/KR, Noto Sans Hebrew, Noto Sans Arabic,
+  Noto Sans Thai, Noto Sans Devanagari, DejaVu Sans, Liberation Sans, FreeSans.
+  `system_fonts` interroge `fontdb` (graisse demi-gras) pour chaque famille et
+  **déduplique les octets identiques** : un même fichier, ou une collection
+  `.ttc` (enregistrée en entier et lue via fontique), n'est transmis qu'une
+  fois même si plusieurs familles demandées y vivent. Aucun `.ttc` n'était
+  installé dans la machine de développement : ce cas n'a pas été exercé.
+- `insert_instrumental_gaps(&mut lyrics, doc, gaps)` : les silences d'au moins
+  `min_gap_ms` (intro, interlude, outro — `LyricsDoc::instrumental_gaps`,
+  durée du lecteur ou du document pour la fin) deviennent des `Lyric`
+  `is_instrumental: true` insérées dans l'ordre chronologique ; Braccato les
+  dessine avec l'icône instrumentale du thème (note ♪ pulsante). Désactivé
+  quand `show_instrumental` est faux ; rien n'est ajouté pour un document non
+  synchronisé, en mode instrumental seul, ou à côté de lignes déjà
+  instrumentales. `LayerSpec` porte `instrumental`, `gap_ms` et `duration_ms`.
+- `LyricsLayer` : détient le seul `Renderer` Braccato (non `Send`), recréé
+  quand le document (`Arc<LyricsDoc>`), la taille de police, la racine, le mode
+  (`Stage`), le mouvement réduit, les silences instrumentaux (activation,
+  seuil, durée) ou la famille changent ; `resize(spec.size)` sur un simple
+  changement de taille ; `set_playing(playing)` à chaque image.
+  - **Préchauffage** : un premier `render(time_s)` est fait à la construction
+    (shaders, atlas de glyphes, mise en page) ; la première image affichée est
+    ensuite une image courante ordinaire.
+  - `builds()` compte les constructions du moteur.
+- `song_fingerprint(doc)` : empreinte peu coûteuse (titre, artiste, niveau de
+  synchronisation, durée, lignes, textes, genre instrumental, temps des mots
+  et des parties, chœurs) ; `overlay.rs` garde le dernier `Arc<LyricsDoc>`
+  tant que l'empreinte
+  ne change pas, sinon la couche est reconstruite.
+- `compose(frame, frame_size, zone, layer, opacity)` : composition « over » en
+  RGBA8 **prémultiplié** (identique à ce qu'attend `present()`), dans la zone
+  `zone`, avec l'opacité globale de l'overlay.
 
-| Valeur | Constante Rust (`anim/constants.rs`) | Source |
-|---|---|---|
-| Ligne inactive `scale(0.95)`, active `1.0` | `BL_REST_SCALE`, `BL_ACTIVE_SCALE` | `styles/variables.css:150-151` ; `engine/animationConfig.ts:117-123` |
-| Transition d'échelle **166 ms** `ease` (entrée et sortie) | `LINE_SCALE_MS`, `LINE_EASING` | `styles/variables.css:79-88` ; `engine/animationConfig.ts:117` ; `engine/lineAnimations.ts:41-59` |
-| `transform-origin` : `left center` ; RTL, agents v2/v3 : `right center` ; agent v1000 : `center center` | `line_origin_x` (`scene.rs`) | `styles/lyrics.css:29-36, 359-375` |
-| Fondu du highlight : entrée **330 ms** `ease`, sortie **500 ms** `ease` | `HIGHLIGHT_FADE_IN_MS`, `HIGHLIGHT_FADE_OUT_MS`, `HIGHLIGHT_FADE_EASING` | `styles/variables.css:90-99` ; `engine/animationConfig.ts:126-127` |
-| Stagger ligne-synchro : **50 ms** par mot | `LINE_SYNCED_WORD_DELAY_MS` | `engine/wordAnimations.ts` (`LINE_SYNCED_WORD_DELAY_MS`) ; `engine/animationConfig.ts` |
-| Actif : blanc α 1 ; inactif : blanc α **0.3** (`--blyrics-inactive-opacity`) | `0.3` dans `scene.rs` (`draw_line_blyrics`, `emit_*`) | `styles/variables.css:23-30` |
-| Blanc pur pour texte, surlignage et halo | `Palette::better_lyrics()` | `styles/variables.css:6-30` |
+## 3. Intégration
 
-### 2.2 Balayage par mot
+- `crates/render/src/scene.rs` ne dessine plus les paroles : fond arrondi,
+  pochette, en-tête (titre, artiste), crédit, états vides et d'erreur, points
+  animés du mode instrumental seul, mode édition. `SceneBuilder::lyrics_zone`
+  retourne la zone où Braccato dessine (en pixels physiques), ou `None` quand
+  Overlayrics dessine tout (pas de paroles, document vide, instrumental seul) :
+  - **Défilement** : contenu (marge 26 px × échelle) moins l'en-tête (si le
+    morceau est affiché) et le crédit ;
+  - **Karaoké** : contenu moins le crédit (toujours réservé quand il y a des
+    paroles) ; le mode instrumental seul n'affiche ses points et son libellé
+    que si `show_instrumental` est actif.
+  - **Panneau latéral** : sous la pochette, le titre et l'artiste (marge
+    22 px × échelle), moins le crédit.
+- `crates/render/src/lib.rs` :
+  - `Renderer::lyrics_zone(&req)` ;
+  - `layer_spec(&req, zone)` : `font_px = font_size × échelle` (même taille
+    pour les trois styles), `root = 10 × échelle`, `stage = style Karaoké`,
+    `reduced_motion`, `instrumental = show_instrumental`, `gap_ms`,
+    `duration_ms = track_duration_ms ou durée du document` ;
+  - `compose_lyrics(frame, req, zone, layer)` : composition dans la zone avec
+    l'opacité globale de l'overlay (`req.opacity`).
+- `crates/core/src/anim/` est supprimé (`overlayrics-core` n'a plus de module
+  d'animation).
+- `crates/app/src/overlay.rs` :
+  - **fil de rendu dédié** `overlayrics-lyrics` (`LyricsWorker`) : il possède
+    `LyricsLayer` ; la boucle Wayland envoie `LyricsJob { doc, famille, spec,
+    time_s, playing, seq, gen }` par un canal `std::sync::mpsc` et reçoit
+    `LyricsReply::{Layer, Failed}` par un canal calloop. Si plusieurs demandes
+    attendent, la plus récente gagne (les autres sont jetées).
+  - **temps** : `lyric_time_ms() / 1000.0`. Le moteur applique lui-même ses
+    avances (+150 ms mot à mot, +115 ms par ligne, +500 ms pour le
+    défilement) ; Overlayrics n'ajoute rien.
+  - **changements** : `set_playing` à chaque image, `resize` au changement de
+    taille, moteur recréé au changement de morceau (document), de taille de
+    police, d'échelle, de mode ou de mouvement réduit ; la couche composée
+    (fond, en-tête, crédit + paroles Braccato) est présentée en une seule image.
+  - **générations** : `lyrics_gen` est incrémenté à chaque changement d'état
+    (pause, saut, style, taille, configuration, pochette, changement de piste).
+    Une couche en vol ou en attente d'une ancienne génération est jetée ; si la
+    zone a changé entre la demande et la réponse, la couche est redemandée.
+  - **`overlayrics render`** (`crates/app/src/render_cli.rs`) utilise les deux
+    moteurs de la même façon (chrome Overlayrics + couche Braccato composée),
+    ce qui rend les images hors écran représentatives de l'overlay.
+  - **fil de paroles disparu** : si le fil s'arrête (panique du moteur, canal
+    fermé) ou si l'envoi d'une demande échoue, la couche en vol est perdue,
+    l'erreur « fil de rendu des paroles arrêté » est signalée, et un nouveau
+    fil est lancé après 1 s ; un échec de lancement de thread n'est retenté
+    qu'après 5 s. Chaque fil porte un identifiant : les messages et la
+    fermeture d'un ancien canal sont ignorés.
+- Journalisation : `debug` toutes les 10 s dans le fil de paroles
+  (`avg_render_ms`, `builds`), `trace` par couche reçue et par image présentée,
+  `warn` dès qu'un intervalle entre deux images présentées dépasse 1,5
+  rafraîchissement (jamais pendant une image figée en pause, ni à la reprise).
 
-| Valeur | Constante Rust | Source |
-|---|---|---|
-| Easing `linear` | `SWIPE_*` (évaluation linéaire) | `styles/variables.css:100` ; `engine/animationConfig.ts:130` |
-| Bord avant `-0.2 → 1.4`, bord arrière `-0.1 → 1.5` (fractions de la largeur du mot) | `SWIPE_START_FROM`, `SWIPE_END_FROM`, `SWIPE_START_TO`, `SWIPE_END_TO` | `styles/variables.css:101-104` ; `engine/animationConfig.ts:131-134` |
-| Bord doux = `1.5 − 1.4 = 0.1` (10 % de la largeur) | `SWIPE_FEATHER` | `engine/sweepPlans.ts` ; `engine/letterPlans.ts:25-35` |
-| Départ du balayage **10 %** de la durée du mot avant son début | `SWIPE_LEAD_RATIO` | `engine/wordAnimations.ts:20` |
-| Durée du balayage **1.6 ×** la durée du mot | `SWIPE_DURATION_RATIO` | `engine/wordAnimations.ts:21` |
-| Décalage de lecture du moteur : `0.150 s` (mot à mot), `0.115 s` (ligne) ; retiré côté harnais par `richsyncOffsetTrim` / `lineOffsetTrim` | non applicable (Overlayrics utilise les temps TTML tels quels) | `styles/variables.css:32-33` ; `engine/clock.ts:99-110` |
-| Masque au repos : `SWEEP_REST = 1.5` largeurs de cellule | `SWEEP_REST` | `engine/sweepPlans.ts:32` |
-| RTL : le bord du masque est inversé (miroir horizontal) | `Paint::sweep` / `rtl` | `engine/contextSweep.ts`, `engine/sweepPlans.ts` |
-| Mots coupés sur plusieurs lignes : une cellule de balayage par fragment | `emit_part_sweep_text` (`scene.rs`) | `engine/contextSweep.ts`, `engine/sweepPlans.ts` |
+## 4. Fluidité
 
-### 2.3 Halo, oscillation, vague de lettres
+- La cadence vient du callback `frame` du compositeur (Wayland) :
+  - chaque demande de callback est comptée (`frame_callbacks`) : un callback
+    surnuméraire, redemandé par le garde-fou, est ignoré tant que le dernier
+    demandé n'est pas arrivé ; un callback sans demande en cours est ignoré ;
+  - dans `frame()`, `frame_pending` retombe, l'intervalle de rafraîchissement
+    est estimé par moyenne exponentielle (0,85 / 0,15, borné 2–100 ms), puis
+    `kick()` pousse le rendu aussi loin que possible : présenter la couche
+    prête, sinon demander la suivante ;
+  - `kick()` n'ouvre jamais plus d'une demande par callback : présenter une
+    image arme le callback `frame` suivant, et aucune nouvelle couche n'est
+    demandée avant qu'il ne revienne. Le rendu des paroles (fil dédié) et le
+    chrome (thread Wayland) se recouvrent donc le temps d'un rafraîchissement.
+- `fps_limit` sous la fréquence de l'écran : dans `frame()`,
+  `steps = floor((1 / fps_limit) / intervalle + 0,1)` ; tant que
+  `frames_since_present < steps`, un nouveau callback est redemandé **sans
+  redessiner**. À 60 Hz avec la limite par défaut (60), `steps = 1` : une image
+  par rafraîchissement. Sur un écran 120 Hz, une image toutes les deux
+  callbacks.
+- Le minuteur calloop n'est qu'un **garde-fou** (1 s) : il ne dessine jamais à
+  la place du callback. Il relance `kick()` si rien n'est en vol ou redemande
+  un callback `frame` s'il s'est perdu. Après une erreur de rendu, il retente
+  avec un délai croissant (0,25 s, doublé à chaque échec jusqu'à 5 s, remis à
+  0,25 s après une image réussie) ; le motif d'erreur n'est journalisé qu'une
+  fois par 10 s.
+- **Pause** : `set_playing(false)` et temps figé ; plus aucune image n'est
+  demandée. Un saut de position en pause est détecté en comparant le temps de
+  la dernière image présentée (`last_pictured_time`) au temps courant du
+  chronomètre : l'image figée est redessinée à la nouvelle position.
+- **Saut en lecture** : le temps absolu est passé à chaque image ; le moteur
+  place directement l'état correspondant.
+- **Changement de morceau** : nouveau document → nouveau moteur (préchauffé),
+  l'ancienne couche est jetée par sa génération.
 
-| Valeur | Constante Rust | Source |
-|---|---|---|
-| Halo blanc alpha **0.5** | `GLOW_COLOR_ALPHA` | `styles/variables.css:11-14` ; `engine/glow.ts:9-23` |
-| Rayon **0.8rem → 0** sur une police de `3rem`, soit `0.8/3 em` | `GLOW_RADIUS_FROM_EM`, `GLOW_RADIUS_TO_EM` | `styles/variables.css:48, 105-106` ; `engine/glow.ts` |
-| Durée `max(1.2 s, 1.2 × durée_mot)`, easing `ease` | `GLOW_MIN_MS`, `GLOW_DURATION_RATIO`, `GLOW_EASING` | `styles/variables.css:107-109` ; `engine/animationConfig.ts:138-139` |
-| Wobble : `scaleX(1)` → pic `translateX(0.05em) scaleX(1.025)` (offset **0.125**) → settle `translateX(0) scaleX(1)` (**0.75**) → `scaleX(1)` ; easings `ease`, `ease-in-out`, `ease-out` ; durée 1 s | `WOBBLE_MS`, `WOBBLE_EASING`, `WOBBLE_PEAK_EASING`, `WOBBLE_PEAK_OFFSET`, `WOBBLE_SETTLE_OFFSET`, `WOBBLE_TRANSLATE_EM`, `WOBBLE_SCALE_X` | `styles/variables.css:111-120` ; `engine/animationConfig.ts:144-153` |
-| Vague : pic `translateY(-0.06em)` à **40 %**, settle `translateY(-0.05em)`, emphase `scale(1.08)` (deux axes, autour du centre de chaque lettre `inline-block`) sur un mot tenu, durée **0.9 s**, rise/fall `ease-in-out`, fill forwards | `LETTER_WAVE_DURATION_MS`, `LETTER_WAVE_CREST_OFFSET`, `LETTER_LIFT_EM`, `LETTER_LIFT_SETTLE_EM`, `LETTER_WAVE_EMPHASIS`, `LETTER_WAVE_RISE_EASING`, `LETTER_WAVE_FALL_EASING` | `engine/letterPlans.ts:19, 90-110` ; `engine/animationConfig.ts:155-162` ; `engine/wordAnimations.ts:233-274` ; `styles/lyrics.css:135-137, 141-143` |
-| Mot tenu (`data-long-word`) : durée > **1500 ms** | `LONG_NOTE_MS` | `inject.ts:54, 454` |
-| Mots lettrés par défaut (`letterWave` actif) : le wobble s'applique au groupe-mot, la vague à chaque lettre | `wobble()`, `letter_wave()` | `inject.ts:496, 529` ; `engine/wordAnimations.ts:215, 273-283` |
-| Instrumental : période des points **1100 ms** (conservé d'Overlayrics) | `INSTRUMENTAL_PERIOD_MS` | rendu Overlayrics existant |
+## 5. Référence A/B (exemple Braccato)
 
-Le halo est un `drop-shadow(0 0 r …)` CSS : rayon de flou `r` = écart-type
-gaussien `r/2` (voir §4).
+La référence est l'exemple `examples/render.rs` de `packages/core-rs`, compilé
+à la révision épinglée :
 
-### 2.4 Défilement (scroll)
+```bash
+cargo build --release --example render   # dans packages/core-rs (révision b717f93…)
+```
 
-| Valeur | Constante Rust | Source |
-|---|---|---|
-| Courbe de départ `cubic-bezier(0.86, 0, 0.2, 1)`, fin `linear` | `SCROLL_EASE` | `styles/variables.css:158-161` ; `engine/lineScrollStyle.ts` |
-| Commit du défilement quand l'horloge de scroll atteint le début de la ligne d'ancre (`scrollTime >= line.time`, soit 0.5 s avant le début) | `commit` (`scene.rs`) | `engine/tick.ts:167, 208` ; `engine/scrollViewport.ts:9` |
-| Durée ligne active : `750 + ln(2)·80 + 20 ≈ 825,45 ms` | `SCROLL_BASE_MS`, `SCROLL_BELOW_LOG_MS`, `SCROLL_BELOW_PER_LINE_MS` | `engine/lineScrollStyle.ts:32-41` |
-| Ligne au-dessus (distance `i`) : `750 + min(i, 6)·20 ms` | `SCROLL_ABOVE_PER_LINE_MS`, `SCROLL_ABOVE_MAX_LINES` | `engine/lineScrollStyle.ts:43-45` |
-| Ligne en dessous (distance `i`) : `750 + ln(i+2)·80 + (i+1)·20 ms` | `SCROLL_BELOW_*` | `engine/lineScrollStyle.ts:34, 47` |
-| Stagger : `staggerScale` comprime le différentiel quand les lignes sont proches ; `continuesEngineScroll` → 1 | `stagger_scale` (`anim/scroll.rs`) | `engine/lineScroll.ts:182-193` |
-| Courbes **additives** par ligne, jamais un `translateY` global | `ScrollCurves`, `MotionCurve` | `engine/motionCurves.ts`, `engine/elementMotion.ts` |
-| Lookahead focus **0.54 s** | `EARLY_SCROLL_CONSIDER_MS` | `engine/animationConfig.ts:8` ; `engine/tick.ts:149, 202-203` |
-| Seuil de fin de ligne **0.5 s** | `LYRIC_ENDING_THRESHOLD_MS` | `engine/autoScroll.ts:20, 70-72` |
-| Deadband **2 px** | `SCROLL_DEADBAND_PX` | `engine/autoScroll.ts:21, 106` |
-| Préparation **120 ms** avant la ligne suivante | `SCROLL_PREPARE_LEAD_MS` | `engine/lineScroll.ts`, `engine/autoScroll.ts:122-123` |
-| Avance du focus de scroll **0.5 s** (`scrollTime = lyricTime + 0.5 s`) | `SCROLL_TIMING_OFFSET_MS` | `styles/variables.css:35` ; `engine/tick.ts:131-133` |
-| Ratio cible **0.37** (Défilement), **0.40** (Panneau latéral) | `SCROLL_TARGET_RATIO`, `PANEL_TARGET_RATIO` | `engine/scrollViewport.ts:9, 35-38` |
-| Focus `.blyrics--active` : `focusLines(engine, scrollTime, 0.54 s)` ; une ligne reste focus jusqu'au début de la suivante ou sa fin ; la classe peut être sur deux lignes à la fois | `focused_lines`, `focus_idx` (`scene.rs`) | `engine/tick.ts:192-217` |
-| Hôte : opacité/flou centrés sur la **première** ligne `.blyrics--active` ; échelle et surlignage sur la ligne réellement chantée | `focus_idx`, `active_row` (`scene.rs`) | hôte de référence (`tools/ab/reference.js`) ; `engine/lineAnimations.ts:41-63` |
-| Ancre = dernière ligne en cours, sinon dernière ligne commencée, sinon première | `find_scroll_anchor` | `engine/scrollViewport.ts:66-69` |
-| `scrollTop` borné à `[0, scrollHeight − viewport]` + marge basse pour atteindre le ratio cible sur la dernière ligne | `draw_scrolling_blyrics` (`scene.rs`) | `engine/autoScroll.ts:83` ; `engine/scrollViewport.ts:112-163` |
-| Saut (> 0.5 s) ou retour arrière : recale le scroll et le focus | `time_jumped` (`scene.rs`) | `engine/clock.ts:56` |
+Protocole utilisé pour comparer (VM sans GPU matériel, Vulkan logiciel
+llvmpipe) :
 
-### 2.5 Focus des lignes voisines
+1. Paroles JSON : la sortie de `to_braccato` sur le LRC de « Killer Queen »
+   (mêmes temps que l'overlay).
+2. Thème : `crates/render/src/default-theme.json` avec, en plus, la valeur
+   `"values": { "--blyrics-font-size": "44px" }` (l'exemple n'a pas d'option de
+   taille de police : sans cette valeur il utilise 3 × root = 30 px à root 10,
+   comme le fait `new_renderer`). L'adaptateur insère exactement la même valeur
+   dans le programme.
+3. Image Overlayrics : `overlayrics render --lyrics killer.lrc --time 27526
+   --font-family Satoshi --no-background --no-credit --no-track-info --no-cover`
+   (la zone est alors exactement le contenu : `(26, 26, 708 × 388)` pour
+   Défilement 760 × 440, `(26, 26, 868 × 132)` pour Karaoké 920 × 200).
+4. Référence : `render lyrics.json theme-44.json 27.526 708 388 ref.png
+   --mode scroll --root 10 Satoshi-Variable.ttf NotoSans-Regular.ttf`
+   (et `--mode stage --stage-scale 1`, taille 868 × 132 pour Karaoké).
+5. Découpe de la même zone dans l'image Overlayrics, puis comparaison
+   (`crates/render/examples/ab_diff.rs` ou `ffmpeg` + comparaison octet à
+   octet ; alpha comparé séparément des couleurs droites).
 
-Les listes de focus viennent du thème par défaut de l'extension,
-`tooling/fixtures/themes/MaterialPulse.rics:58-66` :
+Résultats mesurés (llvmpipe, 27,526 s, Satoshi Variable + Noto Sans, 44 px,
+root 10 ; comparaison canal par canal des images en alpha droit) :
 
-| Valeur | Constante Rust | Source |
-|---|---|---|
-| Opacité (ligne active puis 1, 2, 3, 4… lignes) : `1 0.9 0.73 0.48 0.25` | `FOCUS_OPACITY` | `MaterialPulse.rics:61` |
-| Flou (unités px à la police de référence 40 px) : `0 0 0 0.4px 1px` | `FOCUS_BLUR`, `FOCUS_BLUR_REF_FONT_PX` | `MaterialPulse.rics:62` |
-| Côté déjà chanté : `1 0.78 0.45 0.21` | `FOCUS_OPACITY_BEFORE` | `MaterialPulse.rics:65` |
-| Easing d'interpolation : `ease-in-out` | `FOCUS_EASING` | `MaterialPulse.rics:63` |
-| Transition de focus **360 ms** | `FOCUS_TRANSITION_MS` | `MaterialPulse.rics:55` (`transition: 360ms`) |
-| Flou plafonné à **6.25 px** | `FOCUS_BLUR_MAX_PX` | garde-fou de lisibilité Overlayrics |
-| Échelle de focus `scale-x: 1 1 0.79 0.74` | **non portée** | `MaterialPulse.rics:60` — voir §4 |
+| Style | Zone | Canaux RVB | Alpha (opacité 0,97 de l'overlay) |
+| --- | --- | --- | --- |
+| Défilement (`Scroll`) | 708 × 388 | identiques (0 pixel différent) | 23 275 / 274 704 pixels diffèrent, ≤ 8 / 255 ; max 247 au lieu de 255 |
+| Karaoké (`Stage`, `--stage-scale 1`) | 868 × 132 | identiques (0 pixel différent) | 6 431 / 114 576 pixels diffèrent, ≤ 8 / 255 ; max 247 au lieu de 255 |
 
-Les valeurs du thème `Default.rics` ne contiennent que les keyframes de lift/swell ;
-les listes d'opacité/flou sont celles de `MaterialPulse.rics`.
+Lecture : l'image produite par Braccato est identique au pixel près à celle de
+l'exemple de référence (mêmes canaux RVB partout, même couverture). Le seul
+écart vient de l'opacité globale par défaut de l'overlay (0,97) que
+`compose_lyrics` applique à la couche : l'alpha est multiplié par 0,97 (255 →
+247 au maximum, écart ≤ 8/255). À opacité 1,0, les deux images seraient
+identiques au pixel près.
 
-### 2.6 Easings
+Limites : ces mesures tournent sur llvmpipe (Vulkan logiciel), pas sur un GPU
+matériel ; le Panneau latéral passe par le même `LayoutMode::Scroll` et la même
+composition, seule la zone diffère. La référence avec `Host::default()` ne
+remplit pas `stage_scale` (l'exemple le calcule à partir de la taille) : c'est
+pourquoi l'appel Karaoké passe `--stage-scale 1` pour correspondre à
+`Host { stage_scale: 1, .. }` de l'adaptateur.
 
-Le module `anim/easing.rs` résout les `cubic-bezier` CSS par Newton + bissection
-(sémantique Blink/Gecko) avec les préréglages CSS standards : `linear`,
-`ease = (0.25, 0.1, 0.25, 1)`, `ease-in = (0.42, 0, 1, 1)`,
-`ease-out = (0, 0, 0.58, 1)`, `ease-in-out = (0.42, 0, 0.58, 1)`.
+## 6. Vérifications
 
-## 3. Module pur `overlayrics-core::anim`
+Machine de développement (sans compositeur Wayland ni GPU matériel) :
 
-- `easing.rs` : solveur cubic-bezier, préréglages, tests aux points 0, .25, .5, .75, 1.
-- `clock.rs` : recalage du temps, seuil de saut 0.5 s, correction de dérive.
-- `transition.rs` : transitions interruptibles (valeur courante → nouvelle cible).
-- `focus.rs` : listes de focus, interpolation par distance entière et fractionnaire.
-- `word.rs` : progression du balayage, bords du masque, halo, wobble, vague de lettres.
-- `scroll.rs` : focus anticipé, groupement (`sung`), ancre, cible `scrollTop`, durée par
-  rôle, stagger, courbes additives.
-- `constants.rs` : toutes les constantes ci-dessus, chacune commentée avec sa source.
+- compilation de tout le workspace ; `cargo clippy --workspace --all-targets
+  -- -D warnings` et `cargo fmt --all --check` propres ;
+- tests unitaires (`cargo test --workspace --locked`) : 89 dans
+  `overlayrics-core`, 16 dans `overlayrics-render` (files `compose`,
+  `song_fingerprint`, `font_stack`, conversion `to_braccato` — mots, syllabes,
+  chœurs, ligne, instrumental —, insertion des silences instrumentaux,
+  `layer_spec` — styles, échelle, silences —, zones des trois styles, mise à
+  l'échelle, absence de zone sans paroles) et 39 dans `overlayrics` ; 5 tests
+  de l'outil `ab_diff` (`cargo test -p overlayrics-render --examples`) ;
+- `overlayrics render` sur llvmpipe avec le LRC de « Killer Queen » :
+  Défilement 760 × 440, Karaoké 920 × 200 (plusieurs instants), Panneau
+  latéral 660 × 580 ; images vérifiées à l'œil (balayage, halo, vague de
+  lettres, lignes voisines atténuées, passage d'une ligne à l'autre en
+  Karaoké) ; avec un LRC à long silence (5 s → 25 s), la ligne instrumentale
+  Braccato (note ♪ pulsante) apparaît dans les trois styles à la place de
+  l'ancien texte ;
+- moteur seul (llvmpipe, build debug) : construction + préchauffage ≈ 0,7 s,
+  image suivante 2–7 ms ; pause (`playing = false`, même temps) → image
+  identique ; saut 27,526 s → 30,19 s → image différente sans reconstruction ;
+  redimensionnement 708 × 388 → 600 × 300 → retour → image identique sans
+  reconstruction ; nouveau document → reconstruction ; `Stage` et mouvement
+  réduit → reconstructions attendues ;
+- comparaison A/B contre l'exemple Braccato : voir section 5.
 
-## 4. Écarts et choix documentés
+Non vérifié dans cette machine (à faire sur une session KDE Plasma 6 réelle,
+méthode dans [TEST_KDE.md](TEST_KDE.md)) :
 
-1. **Génération de référence** : le paquet `@braccato/core` 2.0.0-beta.39 est un
-   binaire natif WebGPU/RICS fermé ; le portage suit le moteur DOM/WAAPI public
-   `packages/core` 1.22.0, seule référence complète et lisible. Les valeurs RICS
-   (lift `-0.05/-0.02`, `× 1.11`) ne sont jamais utilisées.
-2. **Focus côté hôte** : `@braccato/core` 1.22.0 ne consomme pas les variables
-   `--blyrics-line-opacity`, `--blyrics-line-blur`, etc. (aucun module de focus dans
-   `dist/engine` ; le compilateur de thème émet seulement les déclarations). La page
-   de référence (`tools/ab/reference.js`) applique donc ces listes côté hôte, avec
-   sa propre transition de 360 ms `ease-in-out` sur l'horloge scriptée (même modèle
-   interruptible que `FocusTrans` côté Rust) ; c'est un écart assumé du harnais, pas
-   une valeur inventée pour le rendu Rust. L'opacité de focus multiplie toute la
-   ligne, surlignage et halo compris, comme le fait le CSS de l'extension (le
-   surlignage est un enfant de la ligne). La classe `.blyrics--active` vient de
-   `focusLines` : deux lignes peuvent être focus en même temps (la ligne chantée
-   reste focus jusqu'au début de la suivante) ; l'hôte centre son focus sur la
-   première ligne focus, tandis que l'échelle 0.95 ↔ 1.0 et le surlignage restent
-   sur la ligne dont le temps est commencé (`lineLifecycle.ts`). Le commit du scroll,
-   lui, se fait quand `scrollTime >= line.time` (0.5 s avant la ligne), pas à l'entrée
-   dans le focus.
-   `MaterialPulse.rics` ajoute `focus.scale-x: 1 1 0.79 0.74` : cette liste n'est ni
-   citée par le prompt de mission ni consommée par le moteur ; seule l'échelle de
-   ligne 0.95 ↔ 1.0 est appliquée.
-3. **Halo** : CSS `drop-shadow(0 0 r …)` n'a pas de flou gaussien exact ; Overlayrics
-   utilise un flou gaussien séparable d'écart-type `sigma = r / 2` (rayon de flou CSS
-   usuel), composé en additif, au lieu d'une ombre répliquée par le moteur. Le halo
-   porte l'alpha de focus de la ligne (comme le `filter` CSS de l'hôte).
-   **Lettres** : le moteur anime chaque lettre `inline-block` autour de son centre
-   (emphase `scale(1.08)` sur les deux axes). Overlayrics applique le même facteur
-   aux deux axes autour du centre de la boîte du glyphe ; le wobble de groupe
-   (`scaleX(1.025)`, `translateX(0.05em)`) partage cette origine (écart < 1 px sur
-   l'espacement des lettres) et les glyphes agrandis sont des quads d'atlas mis à
-   l'échelle, sans ré-rastérisation vectorielle.
-4. **Géométrie du harnais** : la page de référence force la même géométrie que
-   l'overlay : viewport 760 × 440, marge 26 px, zone 708 × 388, police Satoshi 48 px
-   poids 700, interligne 1.333, pas de padding horizontal, écart de ligne `0.42em`.
-   Pour la décision de scroll, le moteur DOM mesure la boîte d'une ligne via
-   `max(offsetHeight, scrollHeight)` : le débordement du masque de balayage ajoute
-   `0.25em` sous le texte, d'où une hauteur de boîte `texte + 0.67em` (96 px pour une
-   ligne, 160 px pour la ligne coupée) et une marge basse de conteneur calculée comme
-   `computeScrollPadding` (`engine/scrollViewport.ts:110-133`). Le rendu Rust
-   reproduit ces deux points pour que le scroll tombe au même endroit.
-5. **RTL** : le moteur DOM pose `data-direction="rtl"` d'après la langue/direction de
-   la ligne ; Overlayrics détecte les lignes RTL par la proportion de caractères des
-   écritures droite-gauche (`is_rtl_text` dans `scene.rs`) et aligne à droite, avec
-   origine `right center` et balayage inversé.
-6. **Mots coupés** : `contextSweep.ts` du moteur crée une cellule de balayage par
-   fragment de mot coupé par le retour à la ligne ; Overlayrics approche cela par
-   fragment de glyphes par ligne (même largeur locale, même bord doux).
-7. **Mouvement réduit** : `prefers-reduced-motion` du navigateur est remplacé par
-   `OVERLAYRICKS_REDUCED_MOTION` (`1/true/yes/on` ou `0/false/no/off`) sinon
-   `[KDE] AnimationDurationFactor <= 0` dans `~/.config/kdeglobals`. Effets : échelle
-   des lignes = 1, wobble, vague de lettres et points instrumentaux coupés ; le
-   balayage, le halo, les fondus et le scroll restent actifs, et le différentiel de
-   scroll par côté est supprimé (`animationConfig.ts:185`). Le harnais A/B ne règle
-   pas le mouvement réduit (mode normal).
-8. **Polices** : Satoshi est extraite de l'extension Better Lyrics uniquement pour
-   les tests locaux (`tools/ab/fonts/`, ignoré par Git) et installée dans
-   `~/.local/share/fonts/`. Sa licence ITF Free Font License interdit la
-   redistribution et la conversion de format : aucun fichier de police n'est commité.
-   Le rendu Rust retombe sur Noto Sans si Satoshi est absente.
-9. **Rastérisation** : la référence est rendue par Chrome/Skia, l'overlay par
-   cosmic-text + wgpu (llvmpipe dans la VM). Les métriques A/B mesurent donc aussi
-   l'écart d'anticrénelage et de substitution de glyphes.
+- boucle Wayland réelle : callback `frame`, présentation, `fps_limit`,
+  intervalles entre images (aucun au-delà de 1,5 rafraîchissement pendant une
+  minute de lecture), pause, saut, changement de morceau et de taille à
+  l'écran ;
+- temps de rendu sur GPU matériel.
 
-## 5. Harnais A/B (`tools/ab/`)
+## 7. Crédits
 
-- `fixture.ttml` / `fixture.js` : même TTML fixe (11 lignes) — mot à mot, ligne
-  coupée (« this line is deliberately long enough to wrap »), hébreu RTL, chœurs
-  (agent `v2`, alignés à droite côté Overlayrics) et note longue « started »
-  (15500–17100 ms, 1600 ms > 1500 ms) pour l'emphase `scale(1.08)`.
-- `reference.js` : `@braccato/core` 1.22.0 dans Chrome headless. Horloge scriptée :
-  `performance.now`, `Date.now` et `document.timeline.currentTime` renvoient le temps
-  de parole (ms). Le moteur est avancé depuis 0 en pas de 20 ms puis au timestamp
-  exact pour les captures isolées (même pas que `--preroll` Rust) ; en mode vidéo,
-  `__renderAt` est appelé à chaque instant d'image (pas de 20 ms puis instant exact,
-  soit 8,33 ms entre images). Chaque animation WAAPI est suivie, mise en pause et
-  positionnée à l'instant de parole capturé (`currentTime = T − startTime`). Le
-  `startTime` réel écrit dans le navigateur est une sentinelle lointaine : sans
-  cela, une animation `fill: none` créée tard dans une longue capture (par exemple
-  le défilement commité à 16 900 ms après ~35 s réelles) serait déjà terminée sur
-  la chronologie réelle de Chrome et supprimée avant la capture ; le moteur, lui,
-  lit et écrit toujours le temps scripté. Les décalages de lecture du thème
-  (0.150 s / 0.115 s) sont retirés avec `richsyncOffsetTrim` / `lineOffsetTrim` ;
-  le focus hôte et ses transitions sont calculés en JS sur la même horloge.
-- `reference.html` : viewport 760 × 440, marge 26 px, zone 708 × 388, Satoshi 48 px
-  700, interligne 1.333, pas de padding horizontal, écart de ligne 0.42em, fond
-  transparent, ratio de scroll 0.37.
-- `capture.mjs` : pilote CDP (Chrome for Testing 159 headless, 760 × 440, fond
-  transparent) ; renvoie le temps, `scrollTop`, l'index actif et le nombre de lignes.
-- `overlayrics render` : rendu hors écran (`--time`, `--preroll`, `--sequence`) ;
-  `--preroll` rejoue 2,5 s en pas de 20 ms pour retrouver l'état de lecture (le premier
-  rendu à froid recale au lieu d'animer) ; `--sequence` rejoue 3 s puis écrit les
-  images aux instants `round(from + i·1000/fps)`.
-- `crates/render/examples/ab_diff.rs` : composition sur fond `#101016`, MAE RVB
-  (0–255), SSIM sur fenêtres de luminance 8 × 8 (stride 4), image d'écart.
-- `run.sh` : grille de 13 timestamps (1560 → 31800 ms : balayage, scroll, chœurs,
-  ligne coupée, note longue, RTL, fin), vidéo 120 fps 13 000–17 150 ms (17 900 /
-  20 800 ms : scroll, balayages, note longue complète), métriques et assemblage mp4.
-
-### Résultats mesurés
-
-Voir `docs/AB_REPORT.md` (mesures de la VM, llvmpipe) : les valeurs sont reportées
-telles quelles, sans arrondi favorable, avec les limites de la VM.
+- **Braccato** (MIT, https://github.com/better-lyrics/braccato) : moteur
+  `braccato-core-rs` (branche `next`, révision
+  `b717f9328015572f1c9ad5ad36153a77984b9103`) et thème `Default.rics` de
+  l'extension Better Lyrics 3.2.0.3.
+- La police Satoshi, propriété de la fonderie ITF (licence ITF Free Font),
+  n'est ni incluse ni redistribuée ; elle est lue dans les polices système
+  (`Satoshi` ou `Satoshi Variable`), puis les replis Noto / DejaVu / Liberation
+  / FreeSans.

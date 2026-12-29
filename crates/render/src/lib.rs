@@ -19,6 +19,7 @@
 //! Vertex and instance buffers, the uniform buffers and the scratch textures
 //! are kept and grown as needed; a frame does not allocate a GPU buffer.
 
+pub mod bl;
 pub mod scene;
 
 use std::ops::Range;
@@ -30,6 +31,7 @@ use overlayrics_core::model::SourceCredit;
 use overlayrics_core::palette::Palette;
 use overlayrics_core::{LyricsDoc, TrackInfo};
 
+pub use crate::scene::Zone;
 use crate::scene::{GlyphEffect, Scene, SceneBuilder};
 
 /// Logical pixels per glyph atlas side.
@@ -114,6 +116,40 @@ impl<'a> FrameRequest<'a> {
             reduced_motion: false,
         }
     }
+}
+
+/// Paramètres de la couche Braccato pour une requête et sa zone : taille de
+/// police `font_size × échelle`, racine CSS `10 × échelle`, disposition `Stage`
+/// pour le style Karaoké et `Scroll` sinon, silences instrumentaux quand
+/// `show_instrumental` est actif.
+pub fn layer_spec(req: &FrameRequest<'_>, zone: Zone) -> bl::LayerSpec {
+    let s = req.scale.max(0.5);
+    bl::LayerSpec {
+        size: (zone.w, zone.h),
+        font_px: req.font_size * s,
+        root: 10.0 * s,
+        stage: req.style == Style::Karaoke,
+        reduced_motion: req.reduced_motion,
+        instrumental: req.show_instrumental,
+        gap_ms: req.instrumental_gap_ms,
+        duration_ms: req
+            .track_duration_ms
+            .or_else(|| req.lyrics.and_then(|d| d.duration_ms)),
+    }
+}
+
+/// Compose la couche de paroles Braccato sur une image Overlayrics.
+pub fn compose_lyrics(
+    frame: &mut [u8],
+    req: &FrameRequest<'_>,
+    zone: Zone,
+    layer: &bl::Layer,
+) -> Result<(), String> {
+    let size = (req.width.max(1), req.height.max(1));
+    if layer.width != zone.w || layer.height != zone.h {
+        return Err("la couche ne correspond pas à la zone des paroles".into());
+    }
+    bl::compose(frame, size, &zone, layer, req.opacity.clamp(0.05, 1.0))
 }
 
 /// One instanced glyph quad.
@@ -880,6 +916,15 @@ impl Renderer {
     }
 
     /// Build and draw one frame. Returns premultiplied RGBA pixels, row-major,
+    /// Zone (pixels physiques) où le moteur Braccato dessine les paroles de
+    /// cette requête ; `None` quand Overlayrics dessine lui-même l'état vide
+    /// ou instrumental.
+    pub fn lyrics_zone(&mut self, req: &FrameRequest<'_>) -> Option<Zone> {
+        let width = req.width.max(1);
+        let height = req.height.max(1);
+        self.builder.lyrics_zone(req, width, height)
+    }
+
     /// top-left origin, `width * height * 4` bytes.
     pub fn render(&mut self, req: &FrameRequest<'_>) -> Result<Vec<u8>> {
         let width = req.width.max(1);
@@ -1356,5 +1401,61 @@ impl Scene {
                 ],
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use overlayrics_core::model::{LyricLine, LyricsDoc, SyncLevel};
+
+    #[test]
+    fn layer_spec_follows_style_scale_and_instrumental_settings() {
+        let doc = LyricsDoc {
+            sync: SyncLevel::Line,
+            lines: vec![LyricLine {
+                start_ms: 0,
+                end_ms: 1000,
+                agent: None,
+                singer: None,
+                kind: Default::default(),
+                words: Vec::new(),
+                background: Vec::new(),
+                text: "a".into(),
+                bg_text: String::new(),
+            }],
+            duration_ms: Some(180_000),
+            ..LyricsDoc::default()
+        };
+        let zone = Zone {
+            x: 26,
+            y: 26,
+            w: 708,
+            h: 370,
+        };
+        let mut req = FrameRequest::new(760, 440, 2.0, Style::Scroll, Palette::better_lyrics());
+        req.lyrics = Some(&doc);
+        req.instrumental_gap_ms = 7000;
+        let s = layer_spec(&req, zone);
+        assert_eq!((s.size, s.font_px, s.root), ((708, 370), 88.0, 20.0));
+        assert!(!s.stage);
+        assert!(s.instrumental, "show_instrumental est actif par défaut");
+        assert_eq!(s.gap_ms, 7000);
+        assert_eq!(s.duration_ms, Some(180_000));
+
+        // Le style ne change pas la taille de police ; Karaoké passe en Stage.
+        req.style = Style::Karaoke;
+        assert!(layer_spec(&req, zone).stage);
+        req.style = Style::Panel;
+        let panel = layer_spec(&req, zone);
+        assert!(!panel.stage);
+        assert_eq!(panel.font_px, 88.0);
+
+        // Durée explicite du lecteur prioritaire, silences désactivés.
+        req.show_instrumental = false;
+        req.track_duration_ms = Some(200_000);
+        let off = layer_spec(&req, zone);
+        assert!(!off.instrumental);
+        assert_eq!(off.duration_ms, Some(200_000));
     }
 }

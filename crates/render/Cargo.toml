@@ -17,3 +17,5 @@ wgpu.workspace = true
 pollster.workspace = true
 image.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
+braccato-core-rs = { git = "https://github.com/better-lyrics/braccato.git", rev = "b717f9328015572f1c9ad5ad36153a77984b9103" }
+serde_json.workspace = true

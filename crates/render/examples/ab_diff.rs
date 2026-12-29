@@ -1,8 +1,10 @@
-//! Pixel comparison helper for the A/B harness (`tools/ab/run.sh`).
+//! Pixel comparison helper for the A/B check against the Braccato reference
+//! (`cargo run --release --example render` in `packages/core-rs`; method in
+//! `docs/ANIMATION_REFERENCE.md`).
 //!
 //! ```text
 //! cargo run -p overlayrics-render --example ab_diff -- \
-//!     --a rust_1560.png --b ref_1560.png --out diff_1560.png [--json]
+//!     --a ours-zone.png --b ref.png --out diff.png [--json]
 //! ```
 //!
 //! Both PNGs are composited over the same dark background (`#101016`) using

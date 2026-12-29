@@ -4,7 +4,6 @@
 //! Everything in this crate is independent from Wayland and the GPU so it can
 //! be unit-tested on any machine.
 
-pub mod anim;
 pub mod cache;
 pub mod clean;
 pub mod clock;

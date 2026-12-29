@@ -26,7 +26,7 @@
     <a class="wordmark" href="#top" aria-label="Overlayrics, back to top">
       <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#f4f1e8"/><circle cx="15" cy="16" r="7.5" fill="none" stroke="#0a0a12" stroke-width="3.4"/><rect x="17" y="20" width="9" height="3.2" rx="1.6" fill="#0a0a12"/></svg>
       <span class="wordmark-text">Overlayrics</span>
-      <span class="ver">0.8.0</span>
+      <span class="ver">0.9.0</span>
     </a>
     <nav class="site-nav" aria-label="Sections">
       <a href="#native">Native</a>
@@ -48,7 +48,7 @@
         </h1>
         <p class="lede">Overlayrics floats live, animated lyrics above any window on KDE Plasma&nbsp;6 — including a full-screen game. It never steals focus, never catches a click, and never puts a browser inside your desktop.</p>
         <div class="hero-actions">
-          <a class="btn primary" href="https://github.com/Matheotaku4/Overlayrics/releases/tag/v0.8.0">Get Overlayrics 0.8.0</a>
+          <a class="btn primary" href="https://github.com/Matheotaku4/Overlayrics/releases/tag/v0.9.0">Get Overlayrics 0.9.0</a>
           <a class="btn ghost" href="#sync">See how it stays in time</a>
         </div>
         <dl class="facts" aria-label="Project facts">
@@ -162,7 +162,7 @@
             <div><dt>lyric time</dt><dd id="t-total">+74 ms ahead</dd></div>
           </dl>
         </div>
-        <p class="stage-note">A live browser replay of the real engine: the word sweep (soft mask edge, 10% early, 1.6× the word), halo, letter wave, wobble, focus lists and additive per-line scroll of Overlayrics 0.8.0, plus the 0.8.0 sync model. The lyrics and word timings of “Killer Queen” by Queen load live from LRCLIB; the game scene and the player telemetry are simulated for this page.</p>
+        <p class="stage-note">A live browser replay of the Better Lyrics motion model: the word sweep (soft mask edge, 10% early, 1.6× the word), halo, letter wave, wobble, focus lists and per-line scroll ported for Overlayrics 0.8.0, plus the sync model. Since Overlayrics 0.9.0 the app itself embeds Better Lyrics’ own native Rust engine (Braccato, <code>braccato-core-rs</code>) and its default theme. The lyrics and word timings of “Killer Queen” by Queen load live from LRCLIB; the game scene and the player telemetry are simulated for this page.</p>
       </div>
     </section>
 
@@ -280,7 +280,7 @@
       <div class="section-head">
         <p class="kicker">Look</p>
         <h2 id="look-title">Looks like <em>Better Lyrics.</em></h2>
-        <p>A faithful pure-Rust port of the Better Lyrics DOM/WAAPI engine (Braccato 1.22.0, default theme 3.2.0.3): the same word-mask sweep, white halo, cascading letter wave, additive per-line scroll and neighbour focus — with every constant pinned in the repository. The text is always white; no colour is extracted from cover art.</p>
+        <p>Overlayrics embeds the real thing: Better Lyrics’ native Rust engine <code>braccato-core-rs</code> (MIT, pinned revision on Braccato’s <code>next</code> branch) with the extension’s compiled default theme (<code>Default.rics</code>) — word-mask sweep, white halo, cascading letter wave, scroll and neighbour focus, straight from Better Lyrics’ own code. The adapter, zones and A/B check are documented in the repository. The text is always white; no colour is extracted from cover art.</p>
       </div>
 
       <ul class="spec-strip" aria-label="Animation constants">
@@ -311,10 +311,10 @@
         </figure>
         <figure class="shot shot-wide">
           <img src="assets/motion-anatomy.webp" width="1600" height="900" loading="lazy" alt="Explainer of the Better Lyrics motion with real engine close-ups: sweep mask, halo and letter wave, focus lists and per-line scroll durations.">
-          <figcaption><span>Motion anatomy</span> The constants behind the look — soft sweep mask, halo, letter wave, focus lists and per-line additive scroll — shown on real engine frames.</figcaption>
+          <figcaption><span>Motion anatomy</span> The motion behind the look — soft sweep mask, halo, letter wave, focus lists and scroll — shown on frames from the Overlayrics renderer.</figcaption>
         </figure>
       </div>
-      <p class="fine-print">Scroll, Side panel, Karaoke and Minimal are frames drawn by the real Rust engine (<code>overlayrics render</code>, 0.8.0) on the real word timings of “Killer Queen”; the desktops, the game scenes and the cover illustration around them are drawn for the project. The live demo above runs the same motion model in your browser.</p>
+      <p class="fine-print">Scroll, Side panel, Karaoke and Minimal are frames drawn by the Overlayrics Rust renderer (<code>overlayrics render</code>, 0.8.0) on the real word timings of “Killer Queen”; the desktops, the game scenes and the cover illustration around them are drawn for the project. Since 0.9.0 the lyrics in the app are drawn by Better Lyrics’ own Braccato engine; the live demo above replays the Better Lyrics motion model in your browser.</p>
 
       <div class="look-lower">
         <div class="presets">
@@ -352,10 +352,10 @@
       <div class="install-grid">
         <div class="terminal" aria-label="Install commands">
           <div class="terminal-bar"><span>Konsole</span><span class="dim">zsh</span></div>
-          <pre><code><span class="c-dim"># release archive (v0.8.0, x86_64 Linux)</span>
-curl -LO https://github.com/Matheotaku4/Overlayrics/releases/download/v0.8.0/overlayrics-v0.8.0-x86_64-linux.tar.gz
-tar -xzf overlayrics-v0.8.0-x86_64-linux.tar.gz
-cd overlayrics-v0.8.0-x86_64-linux
+          <pre><code><span class="c-dim"># release archive (v0.9.0, x86_64 Linux)</span>
+curl -LO https://github.com/Matheotaku4/Overlayrics/releases/download/v0.9.0/overlayrics-v0.9.0-x86_64-linux.tar.gz
+tar -xzf overlayrics-v0.9.0-x86_64-linux.tar.gz
+cd overlayrics-v0.9.0-x86_64-linux
 install -Dm755 overlayrics ~/.local/bin/overlayrics
 install -Dm644 io.github.matheotaku4.Overlayrics.desktop \
   ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
@@ -391,9 +391,9 @@ overlayrics preset minimal</code></pre>
       <div class="closing">
         <p class="closing-line">White words. <em>Right on time.</em></p>
         <div class="closing-links">
-          <a class="btn primary" href="https://github.com/Matheotaku4/Overlayrics/releases/tag/v0.8.0">Download 0.8.0</a>
+          <a class="btn primary" href="https://github.com/Matheotaku4/Overlayrics/releases/tag/v0.9.0">Download 0.9.0</a>
           <a class="btn ghost" href="https://github.com/Matheotaku4/Overlayrics">Source on GitHub</a>
-          <a class="btn ghost" href="https://github.com/Matheotaku4/Overlayrics/blob/main/docs/RELEASE_NOTES_v0.8.0.md">Release notes (French)</a>
+          <a class="btn ghost" href="https://github.com/Matheotaku4/Overlayrics/blob/main/docs/RELEASE_NOTES_v0.9.0.md">Release notes (French)</a>
         </div>
       </div>
     </section>

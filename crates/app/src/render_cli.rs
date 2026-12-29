@@ -1,20 +1,22 @@
 //! Offscreen snapshot renderer: `overlayrics render --lyrics file.ttml --time 1560 --out frame.png`.
 //!
-//! Used by the A/B harness against the Better Lyrics browser engine. It needs
-//! no Wayland compositor and no D-Bus session: the wgpu renderer draws into
-//! its own texture and the PNG is written to disk.
+//! It needs no Wayland compositor and no D-Bus session: the Overlayrics wgpu
+//! renderer draws the chrome (background, cover, header, credit) and the
+//! Braccato engine draws the lyric lines in the lyrics zone; both are composed
+//! and the PNG is written to disk. The reference is Braccato's own
+//! `examples/render` with the same lyrics, theme, fonts, size and time.
 //!
-//! A cold renderer treats its first frame as a seek (scroll and focus snap).
-//! `--preroll <ms>` first replays the animation from `time - ms` in 20 ms
-//! steps, and `--sequence FROM:TO:FPS` renders a playback sequence into a
-//! directory (with a 3 s preroll), so scroll curves and focus transitions are
-//! sampled at the same point of their timeline as in continuous playback.
+//! `--preroll <ms>` replays the lyrics from `time - ms` in 20 ms steps, and
+//! `--sequence FROM:TO:FPS` renders a playback sequence into a directory (with
+//! a 3 s preroll), so the engine builds its state before the saved frames.
 
 use anyhow::{bail, Context, Result};
 use overlayrics_core::config::Style;
 use overlayrics_core::palette::Palette;
-use overlayrics_render::{FrameRequest, Renderer};
+use overlayrics_core::LyricsDoc;
+use overlayrics_render::{bl, compose_lyrics, layer_spec, FrameRequest, Renderer};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Step of the preroll replay (ms): small enough that the renderer never sees
 /// a time jump (its seek threshold is 500 ms) and line changes are detected
@@ -103,31 +105,66 @@ impl Fixed {
     }
 }
 
-/// Draw one frame; when `out` is given, write it as a PNG with straight alpha.
-fn draw(renderer: &mut Renderer, req: &FrameRequest<'_>, out: Option<&Path>) -> Result<()> {
-    let mut pixels = renderer.render(req)?;
-    let Some(path) = out else {
-        return Ok(());
-    };
-    let w = req.width.max(1);
-    let h = req.height.max(1);
-    // The renderer returns premultiplied RGBA. PNG stores straight alpha.
-    for px in pixels.as_chunks_mut::<4>().0 {
-        let a = px[3] as u32;
-        if a == 0 {
-            continue;
+/// The two engines of one snapshot: Overlayrics for the chrome and Braccato
+/// for the lyric lines, both owned by the calling thread.
+struct Engines {
+    chrome: Renderer,
+    lyrics: bl::LyricsLayer,
+    doc: Arc<LyricsDoc>,
+}
+
+impl Engines {
+    fn new(doc: Arc<LyricsDoc>) -> Result<Self> {
+        let chrome = Renderer::new().context("création du moteur de rendu GPU impossible")?;
+        tracing::info!("GPU : {}", chrome.gpu_name());
+        Ok(Self {
+            chrome,
+            lyrics: bl::LyricsLayer::new(),
+            doc,
+        })
+    }
+
+    /// Draw one frame; when `out` is given, write it as a PNG with straight alpha.
+    fn frame(&mut self, req: &FrameRequest<'_>, out: Option<&Path>) -> Result<()> {
+        let zone = self.chrome.lyrics_zone(req);
+        let mut pixels = self.chrome.render(req)?;
+        if let Some(zone) = zone {
+            let spec = layer_spec(req, zone);
+            let layer = self
+                .lyrics
+                .render(
+                    self.doc.clone(),
+                    &req.font_family,
+                    spec,
+                    req.time_ms as f32 / 1000.0,
+                    req.playing,
+                )
+                .map_err(|e| anyhow::anyhow!("rendu des paroles impossible : {e}"))?;
+            compose_lyrics(&mut pixels, req, zone, &layer).map_err(|e| anyhow::anyhow!(e))?;
         }
-        if a < 255 {
-            for c in &mut px[..3] {
-                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+        let Some(path) = out else {
+            return Ok(());
+        };
+        let w = req.width.max(1);
+        let h = req.height.max(1);
+        // The renderer returns premultiplied RGBA. PNG stores straight alpha.
+        for px in pixels.as_chunks_mut::<4>().0 {
+            let a = px[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            if a < 255 {
+                for c in &mut px[..3] {
+                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
             }
         }
+        let img = image::RgbaImage::from_raw(w, h, pixels)
+            .ok_or_else(|| anyhow::anyhow!("tampon d'image de taille inattendue"))?;
+        img.save(path)
+            .with_context(|| format!("écriture de {} impossible", path.display()))?;
+        Ok(())
     }
-    let img = image::RgbaImage::from_raw(w, h, pixels)
-        .ok_or_else(|| anyhow::anyhow!("tampon d'image de taille inattendue"))?;
-    img.save(path)
-        .with_context(|| format!("écriture de {} impossible", path.display()))?;
-    Ok(())
 }
 
 /// Parse `FROM:TO:FPS` (milliseconds, milliseconds, frames per second).
@@ -165,20 +202,20 @@ pub fn run(args: &RenderArgs) -> Result<()> {
         .or(doc.duration_ms)
         .map(|d| d.max(args.time + 1));
 
-    let mut renderer = Renderer::new().context("création du moteur de rendu GPU impossible")?;
-    tracing::info!("GPU : {}", renderer.gpu_name());
+    let doc = Arc::new(doc);
+    let mut engines = Engines::new(doc.clone())?;
     let fixed = fixed_from(args, style);
     if args.preroll_ms > 0 {
         let start = args.time.saturating_sub(args.preroll_ms);
         let mut t = start;
         while t < args.time {
             let req = fixed.request(&doc, track_duration, t);
-            draw(&mut renderer, &req, None)?;
+            engines.frame(&req, None)?;
             t += PREROLL_STEP_MS;
         }
     }
     let req = fixed.request(&doc, track_duration, args.time);
-    draw(&mut renderer, &req, Some(Path::new(&args.out)))
+    engines.frame(&req, Some(Path::new(&args.out)))
 }
 
 /// Render a 120 fps-style frame sequence into the directory `args.out`.
@@ -200,26 +237,25 @@ fn run_sequence(args: &RenderArgs, spec: &str) -> Result<()> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("création de {} impossible", out_dir.display()))?;
 
-    let mut renderer = Renderer::new().context("création du moteur de rendu GPU impossible")?;
-    tracing::info!("GPU : {}", renderer.gpu_name());
+    let doc = Arc::new(doc);
+    let mut engines = Engines::new(doc.clone())?;
     let fixed = fixed_from(args, style);
 
-    // Preroll before the first saved frame so scroll curves, focus and
-    // highlight fades are in their playback state at `from`.
+    // Preroll before the first saved frame so the engine is in its playback
+    // state at `from`.
     let mut t = from.saturating_sub(SEQUENCE_PREROLL_MS);
     while t < from {
         let req = fixed.request(&doc, track_duration, t);
-        draw(&mut renderer, &req, None)?;
+        engines.frame(&req, None)?;
         t += PREROLL_STEP_MS;
     }
 
     let count = (((to - from) as f64 / 1000.0) * f64::from(fps)).round() as u64 + 1;
     for i in 0..count {
-        // Same integer-millisecond rounding as tools/ab/capture.mjs.
         let t_ms = ((from as f64 + (i as f64 * 1000.0) / f64::from(fps)).round()) as u64;
         let req = fixed.request(&doc, track_duration, t_ms);
         let path = out_dir.join(format!("rust_{i:04}.png"));
-        draw(&mut renderer, &req, Some(&path))?;
+        engines.frame(&req, Some(&path))?;
         if i % 30 == 0 {
             tracing::info!("frame {i}/{count} t={t_ms} ms");
         }

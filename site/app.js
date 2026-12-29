@@ -1,11 +1,13 @@
-/* Overlayrics site demo: a faithful browser replay of the Overlayrics 0.8.0
-   renderer — the pure-Rust port of the Better Lyrics DOM engine — and of the
-   0.8.0 sync model. No dependencies.
+/* Overlayrics site demo: a browser replay of the Better Lyrics DOM/WAAPI
+   motion model — the one Overlayrics 0.8.0 ported in Rust (module
+   overlayrics-core::anim, removed in 0.9.0) — and of the 0.8.0 sync model. No
+   dependencies. Since 0.9.0 the app embeds Better Lyrics' own native Rust
+   engine (braccato-core-rs); this page keeps the browser illustration.
 
-   The motion constants and formulas mirror crates/core/src/anim/*.rs and
-   crates/render/src/scene.rs: sweep mask, halo, wobble, letter wave, focus
-   lists with interruptible transitions, and additive per-line scroll curves.
-   Lyrics and word timings for "Killer Queen" by Queen load live from LRCLIB. */
+   The motion constants and formulas mirror that Better Lyrics model: sweep
+   mask, halo, wobble, letter wave, focus lists with interruptible transitions,
+   and per-line scroll curves. Lyrics and word timings for "Killer Queen" by
+   Queen load live from LRCLIB. */
 (() => {
   "use strict";
 
@@ -14,7 +16,8 @@
   const CHORUS_AT = 26.4;
 
   // ---------------------------------------------------------------- constants
-  // Every value is copied from crates/core/src/anim/constants.rs.
+  // Values of the Better Lyrics motion model (ported in 0.8.0); the app itself
+  // now uses the Braccato engine and theme.
   const K = {
     LINE_SCALE_MS: 166,
     FOCUS_TRANSITION_MS: 360,
