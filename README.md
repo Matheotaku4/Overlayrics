@@ -8,6 +8,8 @@ Application **100 % Rust native** : pas d'Electron, pas de Tauri, pas de webview
 
 Site officiel (en anglais) : [matheotaku4.github.io/Overlayrics](https://matheotaku4.github.io/Overlayrics/). Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE). Notes de version 0.9.0 : [docs/RELEASE_NOTES_v0.9.0.md](docs/RELEASE_NOTES_v0.9.0.md).
 
+> **Version Android (1.0 en préparation)** : une application Android native (Kotlin, Jetpack Compose, overlay système) se trouve dans [`android/`](android) — lecture des sessions média, paroles LRCLIB et lrc.red, overlay par-dessus les autres applications. Architecture, vérifications et publication : [docs/ANDROID.md](docs/ANDROID.md). L'APK 1.0 n'est pas encore publié.
+
 ---
 
 ## Aperçus
@@ -363,7 +365,8 @@ crates/
   app/     overlayrics        binaire : démon, overlay layer-shell, MPRIS/BlueZ, sortie
                               PipeWire/BlueZ, tray, raccourcis, client CLI, réglages egui
 site/                        site de présentation en anglais (GitHub Pages)
-docs/                        notes de version, références d'animation, guide de test KDE
+android/                     application Android 1.0 (Kotlin, Compose, overlay système)
+docs/                        notes de version, références d'animation, guide de test KDE, doc Android
 ```
 
 ```bash
@@ -373,6 +376,8 @@ cargo build --release --locked -p overlayrics
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo run -p overlayrics -- --help
+
+cd android && ./gradlew testDebugUnitTest assembleDebug   # Android : 91 tests JVM + APK debug (JDK 17, SDK 35)
 ```
 
 Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exécute le formatage, Clippy et les tests sur `main` et sur chaque pull request. Il tourne sur GitHub depuis le commit `d4b0f01` (exécutions réussies).

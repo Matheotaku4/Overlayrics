@@ -1,0 +1,23 @@
+Overlayrics shows synced lyrics for the song you are playing on top of every app on your phone, even while you use another app or play a game. Lyrics stay white and discreet and never steal focus: they do not block taps and do not receive touches.
+
+Features:
+- Automatic detection of the music player (Spotify, YouTube Music, Deezer, local players…) through Android media sessions.
+- Two styles: Karaoke (active line and next line) and Scroll (several lines around the active line).
+- Word-by-word sweep when lyrics are word-synced, line sweep otherwise; plain text is shown without sync.
+- Animated ♪ note during instrumental gaps of 6 seconds or more.
+- Top, center or bottom position, text size, opacity and translucent background, with an animated preview inside the app.
+- Global offset and per-song saved offset (±50 ms) to fine-tune sync.
+- Reduced motion, hide while paused.
+- Source credit always shown when required.
+
+Lyrics:
+- Provided by LRCLIB and lrc.red, with their credit. No account, no ads, no telemetry.
+- Lyrics are not bundled with the app: they are fetched online for the song being played and cached on the phone.
+
+Permissions:
+- Display over other apps: needed to draw lyrics above the current app.
+- Notification access: required by Android to read the title, artist and position of the music player (media sessions). No notification is read or stored.
+- Notifications: for the notification of the service that keeps the overlay running.
+- Internet: only to look up lyrics on LRCLIB and lrc.red.
+
+Overlayrics is free software under GPL-3.0-or-later. The desktop version for KDE Plasma 6 (Wayland) and the source code are at https://github.com/Matheotaku4/Overlayrics.

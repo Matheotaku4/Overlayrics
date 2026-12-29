@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Disque de lecture (blanc cassé) -->
+    <path
+        android:pathData="M47,31a17,17 0 1,0 0,34a17,17 0 1,0 0,-34z"
+        android:strokeColor="#F4F1E8"
+        android:strokeWidth="8"
+        android:fillColor="#00000000" />
+    <!-- Barre de paroles -->
+    <path
+        android:pathData="M54,58h26a4,4 0 0,1 4,4v0a4,4 0 0,1 -4,4h-26a4,4 0 0,1 -4,-4v0a4,4 0 0,1 4,-4z"
+        android:fillColor="#F4F1E8" />
+</vector>

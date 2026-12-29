@@ -1,0 +1,23 @@
+Overlayrics affiche les paroles synchronisées du morceau en cours par-dessus toutes les applications de votre téléphone, y compris quand vous utilisez une autre application ou jouez. Les paroles restent blanches, discrètes et ne volent jamais le focus : elles ne bloquent aucun clic et ne reçoivent aucun toucher.
+
+Fonctions :
+- Détection automatique du lecteur de musique (Spotify, YouTube Music, Deezer, lecteurs locaux…) via les sessions média Android.
+- Deux styles : Karaoké (ligne active et ligne suivante) et Défilement (plusieurs lignes autour de la ligne active).
+- Balayage par mot quand les paroles sont synchronisées mot à mot, sinon balayage de la ligne ; texte simple affiché sans synchronisation.
+- Note ♪ animée pendant les silences instrumentaux de 6 secondes ou plus.
+- Position en haut, au centre ou en bas de l'écran, taille du texte, opacité et fond translucide réglables, avec un aperçu animé dans l'application.
+- Décalage global et décalage mémorisé par morceau (±50 ms) pour ajuster la synchronisation.
+- Mouvement réduit, masquage en pause.
+- Crédit de la source des paroles toujours affiché quand il est requis.
+
+Paroles :
+- Fournies par LRCLIB et lrc.red, avec leur crédit. Aucun compte, aucune publicité, aucune télémétrie.
+- Les paroles ne sont pas fournies avec l'application : elles sont cherchées en ligne pour le morceau joué, puis mises en cache sur le téléphone.
+
+Autorisations :
+- Affichage par-dessus les autres applications : nécessaire pour dessiner les paroles au-dessus de l'application en cours.
+- Accès aux notifications : Android l'exige pour lire le titre, l'artiste et la position du lecteur de musique (sessions média). Aucune notification n'est lue ni conservée.
+- Notifications : pour la notification du service qui maintient l'overlay actif.
+- Internet : uniquement pour chercher les paroles sur LRCLIB et lrc.red.
+
+Overlayrics est un logiciel libre sous licence GPL-3.0-or-later. La version bureau pour KDE Plasma 6 (Wayland) et le code source sont sur https://github.com/Matheotaku4/Overlayrics.

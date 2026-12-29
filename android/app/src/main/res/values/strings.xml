@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Overlayrics</string>
+    <string name="notification_channel_name">Overlay actif</string>
+    <string name="notification_channel_description">Maintient les paroles en surimpression sur les autres applications.</string>
+    <string name="notification_title">Paroles en surimpression</string>
+    <string name="notification_text">Overlayrics affiche les paroles du morceau en cours.</string>
+    <string name="notification_stop">Masquer</string>
+</resources>
