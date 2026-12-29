@@ -121,7 +121,7 @@ impl<'a> FrameRequest<'a> {
 /// Paramètres de la couche Braccato pour une requête et sa zone : taille de
 /// police `font_size × échelle`, racine CSS `10 × échelle`, disposition `Stage`
 /// pour le style Karaoké et `Scroll` sinon, silences instrumentaux quand
-/// `show_instrumental` est actif.
+/// `show_instrumental` est actif, interligne et contour des glyphes.
 pub fn layer_spec(req: &FrameRequest<'_>, zone: Zone) -> bl::LayerSpec {
     let s = req.scale.max(0.5);
     bl::LayerSpec {
@@ -135,6 +135,9 @@ pub fn layer_spec(req: &FrameRequest<'_>, zone: Zone) -> bl::LayerSpec {
         duration_ms: req
             .track_duration_ms
             .or_else(|| req.lyrics.and_then(|d| d.duration_ms)),
+        line_height: req.line_height,
+        outline: crate::scene::outline_style(req)
+            .map(|(color, width_px)| bl::OutlineStyle { color, width_px }),
     }
 }
 
@@ -1442,6 +1445,28 @@ mod tests {
         assert!(s.instrumental, "show_instrumental est actif par défaut");
         assert_eq!(s.gap_ms, 7000);
         assert_eq!(s.duration_ms, Some(180_000));
+
+        // Interligne et contour sont transmis au moteur Braccato.
+        assert_eq!(s.line_height, 1.25);
+        let outline = s.outline.expect("contour actif par défaut");
+        assert_eq!(
+            outline.color,
+            overlayrics_core::color::Rgba::opaque(0, 0, 0)
+        );
+        assert_eq!(outline.width_px, 1.5 * 2.0 * 1.25);
+        req.line_height = 1.9;
+        req.outline_width = 3.0;
+        let styled = layer_spec(&req, zone);
+        assert_eq!(styled.line_height, 1.9);
+        assert_eq!(styled.outline.unwrap().width_px, 3.0 * 2.0 * 1.25);
+        req.outline = false;
+        assert!(layer_spec(&req, zone).outline.is_none());
+        req.outline = true;
+        req.outline_width = 0.0;
+        assert!(
+            layer_spec(&req, zone).outline.is_none(),
+            "épaisseur nulle : pas de contour"
+        );
 
         // Le style ne change pas la taille de police ; Karaoké passe en Stage.
         req.style = Style::Karaoke;

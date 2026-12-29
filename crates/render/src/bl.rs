@@ -12,10 +12,11 @@ use braccato_core_rs::{
     layout::native::Typesetter,
     model::{detect_sync_type, Lyric, LyricPart},
     offscreen::Renderer,
-    program::ThemeSource,
+    program::{ThemeProgram, ThemeSource},
     song::{build_song, Decorations},
 };
 use cosmic_text::fontdb;
+use overlayrics_core::color::Rgba;
 use overlayrics_core::model::{LyricLine, LyricWord, SyncLevel};
 use overlayrics_core::LyricsDoc;
 
@@ -173,6 +174,73 @@ pub fn insert_instrumental_gaps(lyrics: &mut Vec<Lyric>, doc: &LyricsDoc, gaps: 
     lyrics.sort_by(|a, b| a.start_time_ms.total_cmp(&b.start_time_ms));
 }
 
+/// Contour des glyphes des paroles, dessiné par les ombres du thème Braccato
+/// (quatre copies nettes décalées autour de chaque glyphe).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutlineStyle {
+    /// Couleur du contour (noir sur texte clair, blanc sur texte sombre).
+    pub color: Rgba,
+    /// Distance du contour en pixels physiques.
+    pub width_px: f32,
+}
+
+/// Réglages Overlayrics transmis au thème Braccato.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThemeTweaks {
+    /// Taille de police en pixels physiques (`--blyrics-font-size`).
+    pub font_px: f32,
+    /// Interligne sans unité (`--blyrics-line-height`).
+    pub line_height: f32,
+    /// Contour des glyphes (`--blyrics-word-text-shadow`).
+    pub outline: Option<OutlineStyle>,
+}
+
+/// Applique les réglages Overlayrics au thème Braccato résolu et neutralise
+/// l'anticipation de défilement propre au rendu hors écran.
+fn apply_tweaks(program: &mut ThemeProgram, tweaks: ThemeTweaks) {
+    // Le rendu hors écran de Braccato recalcule la cible de défilement sans
+    // état : avec l'anticipation par défaut (0,54 s) et le seuil de fin de
+    // ligne (0,5 s), la cible saute vers la ligne suivante 0,5 s avant son
+    // début, puis le glissement repart de l'ancienne position au changement de
+    // ligne : aller et retour à chaque phrase. Sans anticipation, la cible ne
+    // change qu'au début d'une ligne ; le défilement anticipé de 0,5 s
+    // (`--blyrics-scroll-timing-offset`) et son glissement restent intacts.
+    program.settings.early_scroll_consider_s = 0.0;
+    program.values.insert(
+        "--blyrics-font-size".into(),
+        format!("{}px", tweaks.font_px),
+    );
+    program.values.insert(
+        "--blyrics-line-height".into(),
+        format!("{}", tweaks.line_height),
+    );
+    match tweaks.outline.filter(|outline| outline.width_px > 0.0) {
+        Some(outline) => {
+            program.values.insert(
+                "--blyrics-word-text-shadow".into(),
+                outline_shadows(outline),
+            );
+        }
+        None => {
+            program.values.remove("--blyrics-word-text-shadow");
+        }
+    }
+}
+
+/// Quatre copies nettes du glyphe autour de lui (gauche, droite, haut, bas) :
+/// le contour des paroles, comme celui du chrome Overlayrics.
+fn outline_shadows(outline: OutlineStyle) -> String {
+    let color = outline.color;
+    let alpha = f32::from(color.a) / 255.0 * 0.5;
+    let rgba = format!("rgba({},{},{},{alpha:.3})", color.r, color.g, color.b);
+    let d = outline.width_px;
+    [(d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)]
+        .iter()
+        .map(|(x, y)| format!("{x:.2}px {y:.2}px 0px {rgba}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Un moteur par morceau. `Renderer` n’est pas `Send` : le créer ET l’utiliser sur le même fil.
 pub fn new_renderer(
     doc: &LyricsDoc,
@@ -180,19 +248,31 @@ pub fn new_renderer(
     size: (u32, u32),
     font_px: f32,
 ) -> Result<Renderer, String> {
-    new_renderer_with(doc, fonts, size, font_px, Host::default(), None)
+    new_renderer_with(
+        doc,
+        fonts,
+        size,
+        Host::default(),
+        None,
+        ThemeTweaks {
+            font_px,
+            line_height: 1.25,
+            outline: None,
+        },
+    )
 }
 
 /// Même moteur, avec un hôte explicite : mode de disposition (`Scroll` ou
 /// `Stage`), taille racine, mouvement réduit et état de lecture. `gaps` ajoute
-/// les lignes instrumentales des longs silences.
+/// les lignes instrumentales des longs silences ; `tweaks` transmet la taille
+/// de police, l'interligne et le contour des glyphes.
 pub fn new_renderer_with(
     doc: &LyricsDoc,
     fonts: Vec<Vec<u8>>,
     size: (u32, u32),
-    font_px: f32,
     host: Host,
     gaps: Option<InstrumentalGaps>,
+    tweaks: ThemeTweaks,
 ) -> Result<Renderer, String> {
     let mut lyrics = to_braccato(doc);
     if let Some(gaps) = gaps {
@@ -204,9 +284,7 @@ pub fn new_renderer_with(
     let logical = (size.0 as f32, size.1 as f32);
     let mut program =
         source.select_for_display(sync, host.playing, host.fullscreen, logical, false);
-    program
-        .values
-        .insert("--blyrics-font-size".into(), format!("{font_px}px"));
+    apply_tweaks(&mut program, tweaks);
     let song = build_song(
         &lyrics,
         &[],
@@ -285,6 +363,10 @@ pub struct LayerSpec {
     pub gap_ms: u64,
     /// Durée du morceau, pour un silence final.
     pub duration_ms: Option<u64>,
+    /// Interligne sans unité (`--blyrics-line-height`).
+    pub line_height: f32,
+    /// Contour des glyphes ; `None` si désactivé ou d'épaisseur nulle.
+    pub outline: Option<OutlineStyle>,
 }
 
 impl LayerSpec {
@@ -305,8 +387,52 @@ pub struct Layer {
 }
 
 /// Clé de reconstruction d'un moteur : document, taille de police, racine,
-/// disposition, mouvement réduit, silences instrumentaux et famille.
-type BuildKey = (u64, u32, u32, u32, bool, bool, u64, Option<u64>, String);
+/// disposition, mouvement réduit, silences instrumentaux, famille, interligne
+/// et contour.
+type BuildKey = (
+    u64,
+    u32,
+    u32,
+    u32,
+    bool,
+    bool,
+    u64,
+    Option<u64>,
+    String,
+    u32,
+    Option<(u8, u8, u8, u8, u32)>,
+);
+
+/// Calcule la clé de reconstruction d'un moteur pour un document, une famille
+/// de polices et des paramètres de couche. Une épaisseur de contour nulle ne
+/// dessine rien : elle a la même clé que l'absence de contour.
+fn engine_key(doc_id: u64, family: &str, spec: LayerSpec) -> BuildKey {
+    let outline = spec
+        .outline
+        .filter(|outline| outline.width_px > 0.0)
+        .map(|outline| {
+            (
+                outline.color.r,
+                outline.color.g,
+                outline.color.b,
+                outline.color.a,
+                outline.width_px.to_bits(),
+            )
+        });
+    (
+        doc_id,
+        spec.font_px.to_bits(),
+        spec.root.to_bits(),
+        u32::from(spec.stage),
+        spec.reduced_motion,
+        spec.instrumental,
+        spec.gap_ms,
+        spec.duration_ms,
+        family.to_string(),
+        spec.line_height.to_bits(),
+        outline,
+    )
+}
 
 /// Moteur Braccato persistant : un `Renderer` par morceau, recréé quand les
 /// paroles ou les paramètres de thème changent, redimensionné sinon.
@@ -380,18 +506,8 @@ impl LyricsLayer {
         } else {
             self.doc_id
         };
-        let build_key: BuildKey = (
-            doc_id,
-            spec.font_px.to_bits(),
-            spec.root.to_bits(),
-            u32::from(spec.stage),
-            spec.reduced_motion,
-            spec.instrumental,
-            spec.gap_ms,
-            spec.duration_ms,
-            family.to_string(),
-        );
-        if self.renderer.is_none() || self.build_key.as_ref() != Some(&build_key) {
+        let key = engine_key(doc_id, family, spec);
+        if self.renderer.is_none() || self.build_key.as_ref() != Some(&key) {
             let fonts = self.fonts_for(family);
             let host = Host {
                 mode: if spec.stage {
@@ -410,15 +526,19 @@ impl LyricsLayer {
                 &doc,
                 fonts,
                 spec.size,
-                spec.font_px,
                 host,
                 spec.gap_settings(),
+                ThemeTweaks {
+                    font_px: spec.font_px,
+                    line_height: spec.line_height,
+                    outline: spec.outline,
+                },
             )?;
             // Préchauffage : la première image est bien plus lente (shaders,
             // atlas de glyphes, mise en page).
             let _ = renderer.render(time_s);
             self.doc_id = doc_id;
-            self.build_key = Some(build_key);
+            self.build_key = Some(key);
             self.doc = Some(doc);
             self.spec = Some(spec);
             self.renderer = Some(renderer);
@@ -818,5 +938,174 @@ mod tests {
         let mut extra = base.clone();
         extra.lines.push(LyricLine::instrumental(2000, 4000));
         assert_ne!(song_fingerprint(&base), song_fingerprint(&extra));
+    }
+
+    #[test]
+    fn tweaks_forward_line_height_outline_and_disable_early_scroll() {
+        let mut program = ThemeProgram::default();
+        program.settings.early_scroll_consider_s = 0.54;
+        program.values.insert(
+            "--blyrics-word-text-shadow".into(),
+            "1px 1px 2px black".into(),
+        );
+        apply_tweaks(
+            &mut program,
+            ThemeTweaks {
+                font_px: 44.0,
+                line_height: 1.7,
+                outline: Some(OutlineStyle {
+                    color: Rgba::opaque(0, 0, 0),
+                    width_px: 2.5,
+                }),
+            },
+        );
+        assert_eq!(
+            program
+                .values
+                .get("--blyrics-font-size")
+                .map(String::as_str),
+            Some("44px")
+        );
+        assert_eq!(
+            program
+                .values
+                .get("--blyrics-line-height")
+                .map(String::as_str),
+            Some("1.7")
+        );
+        // Sans cette remise à zéro, la cible de défilement saute vers la ligne
+        // suivante puis revient au début de celle-ci (aller-retour par phrase).
+        assert_eq!(program.settings.early_scroll_consider_s, 0.0);
+        let shadow = program
+            .values
+            .get("--blyrics-word-text-shadow")
+            .expect("contour transmis");
+        assert_eq!(shadow.matches("rgba(0,0,0,0.500)").count(), 4);
+        for expected in [
+            "2.50px 0.00px 0px",
+            "-2.50px 0.00px 0px",
+            "0.00px 2.50px 0px",
+            "0.00px -2.50px 0px",
+        ] {
+            assert!(
+                shadow.contains(expected),
+                "ombre manquante : {expected} dans {shadow}"
+            );
+        }
+
+        // Le moteur relit ces valeurs dans son thème résolu : interligne 1,7 et
+        // quatre ombres nettes à ±2,5 px, de la même couleur (noir, alpha 0,5).
+        let theme = program.for_viewport(10.0, (1280.0, 720.0));
+        assert!((theme.typography.leading - 1.7).abs() < 1e-6);
+        let shadows = &theme.typography.shadows;
+        assert_eq!(shadows.len(), 4);
+        let mut offsets: Vec<(i32, i32)> = shadows
+            .iter()
+            .map(|(_, x, y, blur)| {
+                assert_eq!(*blur, 0.0);
+                ((x * 100.0).round() as i32, (y * 100.0).round() as i32)
+            })
+            .collect();
+        offsets.sort();
+        assert_eq!(offsets, vec![(-250, 0), (0, -250), (0, 250), (250, 0)]);
+        assert!(shadows.iter().all(|shadow| shadow.0 == shadows[0].0));
+        let mut white = program.clone();
+        apply_tweaks(
+            &mut white,
+            ThemeTweaks {
+                font_px: 44.0,
+                line_height: 1.7,
+                outline: Some(OutlineStyle {
+                    color: Rgba::opaque(255, 255, 255),
+                    width_px: 2.5,
+                }),
+            },
+        );
+        let white = white.for_viewport(10.0, (1280.0, 720.0));
+        assert!(white.typography.shadows[0].0 != shadows[0].0);
+
+        // Contour désactivé ou d'épaisseur nulle : aucune ombre n'est transmise.
+        apply_tweaks(
+            &mut program,
+            ThemeTweaks {
+                font_px: 30.0,
+                line_height: 1.1,
+                outline: Some(OutlineStyle {
+                    color: Rgba::opaque(0, 0, 0),
+                    width_px: 0.0,
+                }),
+            },
+        );
+        assert!(!program.values.contains_key("--blyrics-word-text-shadow"));
+        assert_eq!(
+            program
+                .values
+                .get("--blyrics-line-height")
+                .map(String::as_str),
+            Some("1.1")
+        );
+        let theme = program.for_viewport(10.0, (1280.0, 720.0));
+        assert!((theme.typography.leading - 1.1).abs() < 1e-6);
+        assert!(theme.typography.shadows.is_empty());
+    }
+
+    #[test]
+    fn engine_key_tracks_line_height_and_outline() {
+        let base = LayerSpec {
+            size: (760, 440),
+            font_px: 44.0,
+            root: 10.0,
+            stage: false,
+            reduced_motion: false,
+            instrumental: true,
+            gap_ms: 7000,
+            duration_ms: Some(180_000),
+            line_height: 1.25,
+            outline: Some(OutlineStyle {
+                color: Rgba::opaque(0, 0, 0),
+                width_px: 1.875,
+            }),
+        };
+        let key = engine_key(1, "Satoshi", base);
+        assert_eq!(key, engine_key(1, "Satoshi", base));
+        assert_ne!(key, engine_key(2, "Satoshi", base), "document");
+        assert_ne!(key, engine_key(1, "Noto Sans", base), "famille");
+
+        let mut thicker = base;
+        thicker.line_height = 1.8;
+        assert_ne!(key, engine_key(1, "Satoshi", thicker), "interligne");
+
+        let mut wider = base;
+        wider.outline = Some(OutlineStyle {
+            color: Rgba::opaque(0, 0, 0),
+            width_px: 4.0,
+        });
+        assert_ne!(key, engine_key(1, "Satoshi", wider), "épaisseur du contour");
+
+        let mut recolored = base;
+        recolored.outline = Some(OutlineStyle {
+            color: Rgba::opaque(255, 255, 255),
+            width_px: 1.875,
+        });
+        assert_ne!(
+            key,
+            engine_key(1, "Satoshi", recolored),
+            "couleur du contour"
+        );
+
+        let mut off = base;
+        off.outline = None;
+        assert_ne!(key, engine_key(1, "Satoshi", off), "contour désactivé");
+
+        // Une épaisseur nulle ne dessine rien : même clé que sans contour.
+        let mut zero = base;
+        zero.outline = Some(OutlineStyle {
+            color: Rgba::opaque(0, 0, 0),
+            width_px: 0.0,
+        });
+        assert_eq!(
+            engine_key(1, "Satoshi", off),
+            engine_key(1, "Satoshi", zero)
+        );
     }
 }

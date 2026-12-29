@@ -1,10 +1,14 @@
-# Référence d'animation Better Lyrics (Overlayrics 0.9.0)
+# Référence d'animation Better Lyrics (Overlayrics 0.9.1)
 
 Depuis la 0.9.0, Overlayrics ne réimplémente plus l'animation : il embarque le
 moteur Rust de Better Lyrics, `braccato-core-rs` (MIT), avec le thème par
 défaut compilé de l'extension (`Default.rics`). Le portage DOM/WAAPI
 `@braccato/core` 1.22.0 de la 0.6.0 (`overlayrics-core::anim`) et le dessin des
 paroles dans `scene.rs` sont supprimés.
+
+Depuis la 0.9.1, l'adaptateur transmet aussi l'interligne et le contour des
+glyphes au thème, et désactive l'anticipation de défilement du moteur qui
+causait un aller-retour à chaque changement de ligne (voir section 2).
 
 Correction : la version 2.0 de Braccato n'est **pas** un WASM fermé. Ses sources
 sont sur la branche `next` de `github.com/better-lyrics/braccato`
@@ -41,11 +45,13 @@ révision.
     la ligne d'un bloc.
   - `is_instrumental` reprend `LyricLine::is_instrumental()`, `agent` est
     conservé.
-- `new_renderer_with(doc, fonts, size, font_px, host)` : construit le
+- `new_renderer_with(doc, fonts, size, host, gaps, tweaks)` : construit le
   `Renderer` Braccato (repris du document de consignes, étendu).
   - `ThemeSource` = `include_str!("default-theme.json")`, puis
     `select_for_display(sync, playing, fullscreen, taille_logique, false)`.
-  - `program.values["--blyrics-font-size"] = "<font_px>px"`.
+  - `apply_tweaks(&mut program, tweaks)` : `--blyrics-font-size = "<font_px>px"`,
+    `--blyrics-line-height = "<line_height>"`, `--blyrics-word-text-shadow`
+    (contour) et `settings.early_scroll_consider_s = 0` (voir ci-dessous).
   - `build_song(&lyrics, &[], &Default::default(), &program.settings, Decorations { translations: true, romanizations: true })`.
   - `Typesetter::new(fonts)` (ou `Typesetter::bundled()` sans police), puis
     `Renderer::from_program(song, program, host, typesetter, size, false)`.
@@ -69,11 +75,31 @@ révision.
   quand `show_instrumental` est faux ; rien n'est ajouté pour un document non
   synchronisé, en mode instrumental seul, ou à côté de lignes déjà
   instrumentales. `LayerSpec` porte `instrumental`, `gap_ms` et `duration_ms`.
+- **Réglages transmis au thème (0.9.1)** : `new_renderer_with` applique
+  `ThemeTweaks` au programme Braccato résolu : `--blyrics-font-size` (px
+  physiques), `--blyrics-line-height` (interligne sans unité ; 1,25 par défaut
+  au lieu du 1,333 du thème) et `--blyrics-word-text-shadow` (contour : quatre
+  copies nettes décalées de `±d` sur chaque axe, `d = outline_width × échelle
+  × 1,25`, alpha 0,5, noires sur texte clair ou blanches sur texte sombre,
+  comme le contour du chrome ; aucune ombre sans contour ou à épaisseur
+  nulle). `LayerSpec` porte `line_height` et `outline` (`OutlineStyle`),
+  remplis par `layer_spec` depuis `req.line_height` et `scene::outline_style`.
+  - **Défilement (correctif 0.9.1)** : le rendu hors écran de Braccato
+    (`offscreen.rs`) calcule la cible de défilement avec un `AutoScroll` sans
+    état. Avec l'anticipation par défaut (0,54 s) et le seuil de fin de ligne
+    (0,5 s), la cible saute vers la ligne suivante 0,5 s avant son début,
+    puis, au début de cette ligne, `previous = target(start)` fait repartir le
+    glissement de l'ancienne position : aller-retour à chaque phrase.
+    L'adaptateur remet `settings.early_scroll_consider_s` à 0 ; la cible reste
+    alors constante entre deux débuts de ligne, et le défilement anticipé de
+    0,5 s (`--blyrics-scroll-timing-offset`) et son glissement restent ceux du
+    moteur. La disposition `Stage` (Karaoké) n'est pas concernée.
 - `LyricsLayer` : détient le seul `Renderer` Braccato (non `Send`), recréé
   quand le document (`Arc<LyricsDoc>`), la taille de police, la racine, le mode
   (`Stage`), le mouvement réduit, les silences instrumentaux (activation,
-  seuil, durée) ou la famille changent ; `resize(spec.size)` sur un simple
-  changement de taille ; `set_playing(playing)` à chaque image.
+  seuil, durée), l'interligne, le contour ou la famille changent ("`BuildKey`") ;
+  `resize(spec.size)` sur un simple changement de taille ; `set_playing(playing)`
+  à chaque image.
   - **Préchauffage** : un premier `render(time_s)` est fait à la construction
     (shaders, atlas de glyphes, mise en page) ; la première image affichée est
     ensuite une image courante ordinaire.
@@ -106,7 +132,9 @@ révision.
   - `layer_spec(&req, zone)` : `font_px = font_size × échelle` (même taille
     pour les trois styles), `root = 10 × échelle`, `stage = style Karaoké`,
     `reduced_motion`, `instrumental = show_instrumental`, `gap_ms`,
-    `duration_ms = track_duration_ms ou durée du document` ;
+    `duration_ms = track_duration_ms ou durée du document`, `line_height =
+    req.line_height`, `outline = scene::outline_style(req)` (couleur et
+    `outline_width × échelle × 1,25`, `None` si désactivé ou d'épaisseur nulle) ;
   - `compose_lyrics(frame, req, zone, layer)` : composition dans la zone avec
     l'opacité globale de l'overlay (`req.opacity`).
 - `crates/core/src/anim/` est supprimé (`overlayrics-core` n'a plus de module
@@ -122,7 +150,8 @@ révision.
     défilement) ; Overlayrics n'ajoute rien.
   - **changements** : `set_playing` à chaque image, `resize` au changement de
     taille, moteur recréé au changement de morceau (document), de taille de
-    police, d'échelle, de mode ou de mouvement réduit ; la couche composée
+    police, d'échelle, de mode, de mouvement réduit, d'interligne ou de
+    contour ; la couche composée
     (fond, en-tête, crédit + paroles Braccato) est présentée en une seule image.
   - **générations** : `lyrics_gen` est incrémenté à chaque changement d'état
     (pause, saut, style, taille, configuration, pochette, changement de piste).
@@ -222,6 +251,19 @@ l'exemple de référence (mêmes canaux RVB partout, même couverture). Le seul
 247 au maximum, écart ≤ 8/255). À opacité 1,0, les deux images seraient
 identiques au pixel près.
 
+Note 0.9.1 : cette comparaison A/B a été faite en 0.9.0, avant que
+l'adaptateur ne transmette l'interligne (1,25 par défaut) et le contour. Pour
+refaire la comparaison avec la 0.9.1, donner à la référence les mêmes valeurs
+de thème (interligne 1,25 ; contour par défaut de 1,5 px à l'échelle 1) :
+
+```json
+"values": {
+  "--blyrics-font-size": "44px",
+  "--blyrics-line-height": "1.25",
+  "--blyrics-word-text-shadow": "1.875px 0px 0px rgba(0,0,0,0.500), -1.875px 0px 0px rgba(0,0,0,0.500), 0px 1.875px 0px rgba(0,0,0,0.500), 0px -1.875px 0px rgba(0,0,0,0.500)"
+}
+```
+
 Limites : ces mesures tournent sur llvmpipe (Vulkan logiciel), pas sur un GPU
 matériel ; le Panneau latéral passe par le même `LayoutMode::Scroll` et la même
 composition, seule la zone diffère. La référence avec `Host::default()` ne
@@ -236,12 +278,16 @@ Machine de développement (sans compositeur Wayland ni GPU matériel) :
 - compilation de tout le workspace ; `cargo clippy --workspace --all-targets
   -- -D warnings` et `cargo fmt --all --check` propres ;
 - tests unitaires (`cargo test --workspace --locked`) : 89 dans
-  `overlayrics-core`, 16 dans `overlayrics-render` (files `compose`,
+  `overlayrics-core`, 18 dans `overlayrics-render` (files `compose`,
   `song_fingerprint`, `font_stack`, conversion `to_braccato` — mots, syllabes,
   chœurs, ligne, instrumental —, insertion des silences instrumentaux,
-  `layer_spec` — styles, échelle, silences —, zones des trois styles, mise à
-  l'échelle, absence de zone sans paroles) et 39 dans `overlayrics` ; 5 tests
-  de l'outil `ab_diff` (`cargo test -p overlayrics-render --examples`) ;
+  `layer_spec` — styles, échelle, silences, interligne, contour —, zones des
+  trois styles, mise à l'échelle, absence de zone sans paroles, `apply_tweaks`
+  — valeurs CSS relues par le moteur (interligne 1,7 ; quatre ombres nettes
+  à ±2,5 px, même couleur) et anticipation de défilement à zéro —, clé de
+  reconstruction `engine_key` — document, famille, interligne, contour) et 39
+  dans `overlayrics` ; 5 tests de l'outil `ab_diff`
+  (`cargo test -p overlayrics-render --examples`) ;
 - `overlayrics render` sur llvmpipe avec le LRC de « Killer Queen » :
   Défilement 760 × 440, Karaoké 920 × 200 (plusieurs instants), Panneau
   latéral 660 × 580 ; images vérifiées à l'œil (balayage, halo, vague de
@@ -255,7 +301,23 @@ Machine de développement (sans compositeur Wayland ni GPU matériel) :
   redimensionnement 708 × 388 → 600 × 300 → retour → image identique sans
   reconstruction ; nouveau document → reconstruction ; `Stage` et mouvement
   réduit → reconstructions attendues ;
-- comparaison A/B contre l'exemple Braccato : voir section 5.
+- **0.9.1, défilement** : séquences `overlayrics render --sequence` à 12 i/s
+  (Défilement, LRC par ligne et LRC mot à mot, 20 s → 26,5 s ; Panneau latéral
+  à 10 i/s) ; suivi de chaque ligne image par image : pendant une transition,
+  la ligne sortante monte de façon monotone et la ligne entrante s'approche
+  de sa position cible (centre ≈ 165 px sur 440, ≈ 222 px sur 580) sans
+  jamais redescendre, puis reste fixe jusqu'au changement de phrase suivant
+  (une seule transition par phrase, plus d'aller-retour) ; Karaoké 20 i/s :
+  passage de ligne inchangé ;
+- **0.9.1, interligne** : image fixe à 21 s, `--line-height 1.05`, 1.25 et
+  2.0 → l'écart vertical entre les lignes augmente visiblement (trois lignes
+  visibles à 1.05, deux puis une seule à 2.0) ;
+- **0.9.1, contour** : image fixe à 21 s, `--outline-width 0`, 1.5 et 4 →
+  pixels sombres opaques dans la zone des paroles : 0, 5 154 puis 10 649 ;
+  `--no-outline` avec `--outline-width 4` donne exactement l'image sans
+  contour ; même effet mesuré en Karaoké et en Panneau latéral ;
+- comparaison A/B contre l'exemple Braccato : voir section 5 (faite en 0.9.0,
+  avant la transmission de l'interligne et du contour).
 
 Non vérifié dans cette machine (à faire sur une session KDE Plasma 6 réelle,
 méthode dans [TEST_KDE.md](TEST_KDE.md)) :

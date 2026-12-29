@@ -202,6 +202,9 @@ enum Commands {
         /// N'affiche pas le contour des glyphes
         #[arg(long)]
         no_outline: bool,
+        /// Épaisseur du contour des glyphes, en pixels logiques
+        #[arg(long, default_value_t = 1.5)]
+        outline_width: f32,
         /// N'affiche pas la source des paroles
         #[arg(long)]
         no_credit: bool,
@@ -934,6 +937,7 @@ fn run(cli: Cli) -> Result<()> {
             font_family,
             no_background,
             no_outline,
+            outline_width,
             no_credit,
             no_track_info,
             no_cover,
@@ -951,6 +955,7 @@ fn run(cli: Cli) -> Result<()> {
             font_family: font_family.clone(),
             background: !*no_background,
             outline: !*no_outline,
+            outline_width: *outline_width,
             show_credit: !*no_credit,
             show_track_info: !*no_track_info,
             show_cover: !*no_cover,

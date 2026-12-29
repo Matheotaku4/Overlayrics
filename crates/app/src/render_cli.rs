@@ -40,6 +40,7 @@ pub struct RenderArgs {
     pub font_family: String,
     pub background: bool,
     pub outline: bool,
+    pub outline_width: f32,
     pub show_credit: bool,
     pub show_track_info: bool,
     pub show_cover: bool,
@@ -61,6 +62,7 @@ struct Fixed {
     line_height: f32,
     background: bool,
     outline: bool,
+    outline_width: f32,
     show_credit: bool,
     show_track_info: bool,
     show_cover: bool,
@@ -88,6 +90,7 @@ impl Fixed {
         req.background = self.background;
         req.background_opacity = if self.background { 0.42 } else { 0.0 };
         req.outline = self.outline;
+        req.outline_width = self.outline_width;
         req.show_credit = self.show_credit;
         req.show_track_info = self.show_track_info;
         req.show_cover = self.show_cover;
@@ -283,6 +286,7 @@ fn fixed_from(args: &RenderArgs, style: Style) -> Fixed {
         line_height: args.line_height,
         background: args.background,
         outline: args.outline,
+        outline_width: args.outline_width,
         show_credit: args.show_credit,
         show_track_info: args.show_track_info,
         show_cover: args.show_cover,

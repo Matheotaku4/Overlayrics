@@ -240,6 +240,27 @@ impl Ctx<'_, '_> {
     }
 }
 
+/// Contour des glyphes : couleur (noir sur texte clair, blanc sur texte
+/// sombre) et distance en pixels physiques, communs au chrome Overlayrics et
+/// aux paroles dessinées par Braccato. `None` sans contour ou d'épaisseur nulle.
+pub(crate) fn outline_style(req: &FrameRequest<'_>) -> Option<(Rgba, f32)> {
+    if !req.outline {
+        return None;
+    }
+    let s = req.scale.max(0.5);
+    let dist = req.outline_width.max(0.0) * s * 1.25;
+    if dist <= 0.0 {
+        return None;
+    }
+    let light_text = req.palette.unsung.luminance() > 0.45 || req.palette.accent.luminance() > 0.45;
+    let color = if light_text {
+        Rgba::opaque(0, 0, 0)
+    } else {
+        Rgba::opaque(255, 255, 255)
+    };
+    Some((color, dist))
+}
+
 /// True when the lyric lines of `doc` are delegated to Braccato: any timed
 /// document with text lines. An instrumental-only or empty document keeps the
 /// Overlayrics empty state.
@@ -295,20 +316,7 @@ impl SceneBuilder {
     fn ctx<'a, 'b>(req: &'a FrameRequest<'b>, width: u32, height: u32) -> Ctx<'a, 'b> {
         let s = req.scale.max(0.5);
         let palette = &req.palette;
-        let outline = if req.outline {
-            let light_text = palette.unsung.luminance() > 0.45 || palette.accent.luminance() > 0.45;
-            let color = if light_text {
-                Rgba::opaque(0, 0, 0)
-            } else {
-                Rgba::opaque(255, 255, 255)
-            };
-            Some(Outline {
-                dist: req.outline_width.max(0.0) * s * 1.25,
-                color,
-            })
-        } else {
-            None
-        };
+        let outline = outline_style(req).map(|(color, dist)| Outline { dist, color });
         Ctx {
             req,
             w: width as f32,
