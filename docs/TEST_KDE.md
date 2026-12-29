@@ -12,7 +12,7 @@ Toutes les commandes se lancent dans un terminal **Konsole ouvert dans ta sessio
 ```bash
 cd ~/Overlayrics            # adapte le chemin de ton clone
 git pull
-rustc --version             # 1.89 ou plus récent requis
+rustc --version             # 1.96 ou plus récent requis
 cargo build --release --locked -p overlayrics
 mkdir -p ~/.local/bin ~/.local/share/applications
 install -Dm755 target/release/overlayrics ~/.local/bin/overlayrics
