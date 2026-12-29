@@ -37,4 +37,4 @@ Les réglages (style, position, taille, opacité, fond, décalages, crédit, sil
 
 ## Publication
 
-Le workflow `.github/workflows/android.yml` construit et teste le projet, et publie une release GitHub (APK signé + `SHA256SUMS`) quand un tag ou une branche `android-v*` correspondant à `versionName` est poussé. Secrets et métadonnées F-Droid : [docs/ANDROID.md](../docs/ANDROID.md) §8.
+Le workflow `.github/workflows/android.yml` construit et teste le projet, et publie une release GitHub (APK et AAB signés + `SHA256SUMS`) quand un tag ou une branche `android-v*` correspondant à `versionName` est poussé. Secrets et métadonnées F-Droid : [docs/ANDROID.md](../docs/ANDROID.md) §8.

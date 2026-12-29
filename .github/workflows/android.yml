@@ -5,14 +5,10 @@ on:
     # Une branche nommée android-vX.Y.Z publie aussi la release (même principe
     # que les branches vX.Y.Z du bureau) : le job release construit, crée le tag
     # android-vX.Y.Z sur le commit poussé, publie la release puis supprime la branche.
+    # Pas de filtre `paths` sur `push` : un push sur `android-v*` doit toujours
+    # déclencher la publication, même si son commit ne touche aucun fichier Android.
     branches: [main, "android-v*"]
     tags: ["android-v*"]
-    paths:
-      - "android/**"
-      - "fastlane/**"
-      - ".github/workflows/android.yml"
-      - "docs/ANDROID.md"
-      - "docs/RELEASE_NOTES_ANDROID_*.md"
   pull_request:
     paths:
       - "android/**"
@@ -128,7 +124,7 @@ jobs:
           mkdir -p dist
           cp android/app/build/outputs/apk/release/app-release.apk "dist/overlayrics-android-v${TAG_VERSION}.apk"
           cp android/app/build/outputs/bundle/release/app-release.aab "dist/overlayrics-android-v${TAG_VERSION}.aab"
-          (cd dist && sha256sum "overlayrics-android-v${TAG_VERSION}.apk" > SHA256SUMS)
+          (cd dist && sha256sum "overlayrics-android-v${TAG_VERSION}.apk" "overlayrics-android-v${TAG_VERSION}.aab" > SHA256SUMS)
           NOTES="docs/RELEASE_NOTES_ANDROID_v${TAG_VERSION}.md"
           if [ -f "$NOTES" ]; then
             cp "$NOTES" release-body.md
@@ -136,6 +132,20 @@ jobs:
             printf '# Overlayrics Android %s\n' "$TAG_VERSION" > release-body.md
           fi
           ls -la dist
+      - name: Vérifier la signature de l'APK et de l'AAB
+        working-directory: .
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT="$SDK/build-tools/35.0.0"
+          APK="dist/overlayrics-android-v${{ steps.prepare.outputs.version }}.apk"
+          AAB="dist/overlayrics-android-v${{ steps.prepare.outputs.version }}.aab"
+          "$BT/apksigner" verify --print-certs "$APK"
+          BADGING="$("$BT/aapt2" dump badging "$APK")"
+          printf '%s\n' "$BADGING" | grep -E "^package:|^minSdkVersion:|^targetSdkVersion:"
+          printf '%s\n' "$BADGING" | grep -E "versionName='${{ steps.prepare.outputs.version }}'" > /dev/null
+          keytool -printcert -jarfile "$AAB" | grep -E "Owner:|SHA256:"
+          echo "Signatures APK et AAB vérifiées"
       - name: Publier la release GitHub
         uses: softprops/action-gh-release@v2
         with:
@@ -147,6 +157,7 @@ jobs:
           body_path: release-body.md
           files: |
             dist/overlayrics-android-*.apk
+            dist/overlayrics-android-*.aab
             dist/SHA256SUMS
       - name: Archiver l'AAB
         uses: actions/upload-artifact@v4

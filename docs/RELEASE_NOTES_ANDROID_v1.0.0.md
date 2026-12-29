@@ -1,6 +1,6 @@
 # Overlayrics Android 1.0.0 — premières paroles en surimpression sur téléphone
 
-Première version Android d'Overlayrics : une application native Kotlin qui affiche les paroles synchronisées du morceau en cours par-dessus toutes les applications, sans voler le focus ni bloquer les clics. Brouillon prêt pour la publication (`android-v1.0.0`), non publié à ce jour.
+Première version Android d'Overlayrics : une application native Kotlin qui affiche les paroles synchronisées du morceau en cours par-dessus toutes les applications, sans voler le focus ni bloquer les clics. Version 1.0.0 (`android-v1.0.0`).
 
 ## Ce qui arrive
 
@@ -32,6 +32,8 @@ Première version Android d'Overlayrics : une application native Kotlin qui affi
 ## Installation
 
 - APK : `overlayrics-android-v1.0.0.apk` (signé avec la clé de release), empreinte dans `SHA256SUMS`.
+- AAB (Google Play) : `overlayrics-android-v1.0.0.aab` (signé avec la même clé), publié avec la release, empreinte dans `SHA256SUMS`.
+- Empreinte SHA-256 du certificat de signature (APK et AAB) : `29:DB:96:85:BC:43:CD:6F:8A:BA:B8:1C:AA:51:D4:54:8C:88:6E:07:62:1F:15:2B:EE:FC:A0:96:46:7F:EC:58` (`apksigner verify --print-certs` ou `keytool -printcert -jarfile`).
 - Android 8.0 (API 26) ou plus récent.
 - Au premier lancement : accorder **Accès aux notifications** et **Affichage par-dessus les autres applications**, puis appuyer sur **Afficher l'overlay**.
 

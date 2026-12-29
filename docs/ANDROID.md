@@ -1,6 +1,6 @@
 # Overlayrics Android 1.0 — architecture, vérifications et publication
 
-Overlayrics Android est l'application native Android des paroles synchronisées en surimpression : les paroles du morceau joué par le téléphone s'affichent au-dessus de toutes les applications, sans voler le focus ni intercepter les touches. Le projet vit dans [`android/`](../android) ; il est prêt à être publié en **1.0.0** (versionCode 1) mais **n'est pas encore publié** : aucune release Android n'a été créée, le workflow de publication n'a pas encore tourné.
+Overlayrics Android est l'application native Android des paroles synchronisées en surimpression : les paroles du morceau joué par le téléphone s'affichent au-dessus de toutes les applications, sans voler le focus ni intercepter les touches. Le projet vit dans [`android/`](../android) ; il est en version **1.0.0** (versionCode 1) : le job `build` du workflow tourne sur `main`, et la release GitHub se publie avec la branche ou le tag `android-v1.0.0` (voir §8).
 
 Ce document décrit l'architecture (lecture des médias, paroles, overlay, rendu), les autorisations, ce qui a été vérifié dans la machine de développement et comment publier la 1.0.
 
@@ -194,7 +194,7 @@ Machine de développement : Linux x86_64 sans appareil ni émulateur Android (JD
 - `./gradlew lintDebug` (après les correctifs d'audit) : 0 erreur ; 19 avertissements, tous informatifs : versions plus récentes disponibles pour AGP et les bibliothèques AndroidX (versions choisies de fin 2024, testées ensemble) et dossier `mipmap-anydpi-v26` signalé comme redondant avec `minSdk 26` (il reste nécessaire : Android n'accepte l'icône adaptative que dans un dossier `-v26`).
 - **Fournisseurs en réel** depuis la VM avec `UrlConnectionHttpFetcher` (test temporaire, non conservé) : « Killer Queen » (Queen) → LRCLIB renvoie un LRC ligne par ligne (43 lignes, 2 670 ms → 164 830 ms), lrc.red renvoie un LRC enrichi mot à mot (48 lignes, crédit `Lyrics from lrc.red`, titre/artiste/durée 181 024 ms) ; `LyricsRepository.load` trouve puis sert depuis le cache au second appel.
 
-**Non vérifié pour le workflow :** `.github/workflows/android.yml` n'a jamais tourné sur GitHub (aucun push) ; sa syntaxe et sa logique n'ont été relues qu'à la main. Le premier push sur `main` validera le job `build` (tests, APK debug, APK/AAB release, artefacts) ; un tag ou une branche `android-v1.0.0` validera le job `release` (signature, release GitHub, `SHA256SUMS`).
+**Workflow GitHub :** le job `build` a tourné sur `main` (commit `2782021`) : tests, APK debug, APK/AAB release non signés et dépôt des artefacts, tout est vert. Le job `release` (clé de signature, APK et AAB signés, vérification des signatures, `SHA256SUMS`, release GitHub, suppression de la branche) n'a pas encore tourné sur GitHub : il est validé par la publication `android-v1.0.0` (voir §8) ; ses commandes ont été rejouées en local sur les fichiers signés avec la vraie clé.
 
 **Non vérifié (aucun appareil ni émulateur ici) :**
 
@@ -213,16 +213,17 @@ Machine de développement : Linux x86_64 sans appareil ni émulateur Android (JD
 ### État actuel
 
 - `versionName = "1.0.0"`, `versionCode = 1` dans [`android/app/build.gradle.kts`](../android/app/build.gradle.kts).
-- Notes de version préparées : [`docs/RELEASE_NOTES_ANDROID_v1.0.0.md`](RELEASE_NOTES_ANDROID_v1.0.0.md).
-- Workflow préparé : [`.github/workflows/android.yml`](../.github/workflows/android.yml) (non déclenché).
-- Aucune release Android publiée, aucune clé de signature créée.
+- Notes de version : [`docs/RELEASE_NOTES_ANDROID_v1.0.0.md`](RELEASE_NOTES_ANDROID_v1.0.0.md).
+- Workflow : [`.github/workflows/android.yml`](../.github/workflows/android.yml) ; le job `build` tourne sur `main`, le job `release` sur `android-v1.0.0`.
+- Clé de signature de release : `android/overlayrics-release.jks` (RSA 4096, alias `overlayrics`, PKCS12, valide 10 000 jours), avec `android/keystore.properties` et `android/keystore.b64` (base64 pour `ANDROID_KEYSTORE_BASE64`) — fichiers ignorés par git, à sauvegarder hors du dépôt. Empreinte SHA-256 du certificat : `29:DB:96:85:BC:43:CD:6F:8A:BA:B8:1C:AA:51:D4:54:8C:88:6E:07:62:1F:15:2B:EE:FC:A0:96:46:7F:EC:58`.
+- La release GitHub `android-v1.0.0` reste à déclencher après avoir renseigné les quatre secrets ci-dessous dans GitHub.
 
 ### Option A — release GitHub (recommandée pour publier tout de suite)
 
 Le workflow `Android` :
 
 - sur `push` vers `main` (chemins `android/**`, `fastlane/**`, workflow, docs Android) et sur pull request : lance les tests, construit l'APK debug et l'APK/AAB release (signé si les quatre secrets sont présents, sinon non signé) et les dépose en artefacts ; le secret `ANDROID_KEYSTORE_BASE64` est exposé en variable d'environnement `KEYSTORE_B64` pour être testé dans un `if` (le contexte `secrets` n'y est pas lisible) ;
-- sur un tag `android-v*` **ou une branche `android-v*`** (par exemple `android-v1.0.0`) : vérifie que le nom correspond à `versionName`, exige la clé de signature, construit l'APK et l'AAB release signés, crée le tag `android-v1.0.0` s'il manque (cas d'une branche), publie la release GitHub `Overlayrics Android 1.0.0` avec `overlayrics-android-v1.0.0.apk` et `SHA256SUMS` (l'AAB reste en artefact de workflow), puis supprime la branche `android-v1.0.0`.
+- sur un tag `android-v*` **ou une branche `android-v*`** (par exemple `android-v1.0.0`) : vérifie que le nom correspond à `versionName`, exige la clé de signature, construit l'APK et l'AAB release signés, crée le tag `android-v1.0.0` s'il manque (cas d'une branche), vérifie la signature des deux fichiers, publie la release GitHub `Overlayrics Android 1.0.0` avec `overlayrics-android-v1.0.0.apk`, `overlayrics-android-v1.0.0.aab` et `SHA256SUMS` (empreintes SHA-256 des deux fichiers), puis supprime la branche `android-v1.0.0` ; l'AAB est aussi déposé en artéfact de workflow.
 
 Secrets à créer dans GitHub (Settings → Secrets and variables → Actions) :
 
@@ -253,7 +254,7 @@ git push origin android-v1.0.0                # tag -> release
 #   (la branche est supprimée automatiquement après la publication)
 ```
 
-Vérifier ensuite la release (APK + `SHA256SUMS`), la télécharger, comparer l'empreinte et l'installer sur un appareil (section 7).
+Vérifier ensuite la release (APK, AAB + `SHA256SUMS`), la télécharger, comparer les empreintes (fichiers et certificat, voir §8) et l'installer sur un appareil (section 7).
 
 ### Option B — F-Droid
 
