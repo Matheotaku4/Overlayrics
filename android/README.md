@@ -1,6 +1,6 @@
 # Overlayrics Android
 
-Application Android native (Kotlin, Jetpack Compose, overlay système) des paroles synchronisées en surimpression. Version **1.0.0** (versionCode 1), projet prêt à publier — voir [docs/ANDROID.md](../docs/ANDROID.md) pour l'architecture, les vérifications et la publication.
+Application Android native (Kotlin, Jetpack Compose, overlay système) des paroles synchronisées en surimpression. Version **1.0.0** (versionCode 1), publiée le 29 décembre 2026 : [release android-v1.0.0](https://github.com/Matheotaku4/Overlayrics/releases/tag/android-v1.0.0) (APK, AAB, `SHA256SUMS`, notes de version) — voir [docs/ANDROID.md](../docs/ANDROID.md) pour l'architecture, les vérifications et la publication.
 
 ## Construire
 
@@ -37,4 +37,4 @@ Les réglages (style, position, taille, opacité, fond, décalages, crédit, sil
 
 ## Publication
 
-Le workflow `.github/workflows/android.yml` construit et teste le projet, et publie une release GitHub (APK et AAB signés + `SHA256SUMS`) quand un tag ou une branche `android-v*` correspondant à `versionName` est poussé. Secrets et métadonnées F-Droid : [docs/ANDROID.md](../docs/ANDROID.md) §8.
+La 1.0.0 est publiée dans la [release android-v1.0.0](https://github.com/Matheotaku4/Overlayrics/releases/tag/android-v1.0.0) (APK, AAB, `SHA256SUMS`, notes de version). Le workflow `.github/workflows/android.yml` construit et teste le projet, et publie une release GitHub (APK et AAB signés + `SHA256SUMS`) quand un tag ou une branche `android-v*` correspondant à `versionName` est poussé. Secrets et métadonnées F-Droid : [docs/ANDROID.md](../docs/ANDROID.md) §8.

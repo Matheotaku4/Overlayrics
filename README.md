@@ -6,9 +6,9 @@ Paroles synchronisées en surimpression pour **KDE Plasma 6 (Wayland)**. Overlay
 
 Application **100 % Rust native** : pas d'Electron, pas de Tauri, pas de webview. Le rendu passe par `wgpu` et `cosmic-text`, la surface par `wlr-layer-shell`, les médias par D-Bus (`zbus`), le tray par StatusNotifierItem (`ksni`) et les réglages par `egui`/`eframe` dans un processus séparé.
 
-Site officiel (en anglais) : [matheotaku4.github.io/Overlayrics](https://matheotaku4.github.io/Overlayrics/). Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE). Notes de version 0.9.1 : [docs/RELEASE_NOTES_v0.9.1.md](docs/RELEASE_NOTES_v0.9.1.md) (0.9.0 : [docs/RELEASE_NOTES_v0.9.0.md](docs/RELEASE_NOTES_v0.9.0.md)).
+Site officiel (en anglais) : [matheotaku4.github.io/Overlayrics](https://matheotaku4.github.io/Overlayrics/). Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE). Notes de version 0.9.1 : [docs/RELEASE_NOTES_v0.9.1.md](docs/RELEASE_NOTES_v0.9.1.md) (0.9.0 : [docs/RELEASE_NOTES_v0.9.0.md](docs/RELEASE_NOTES_v0.9.0.md)). Notes de version Android 1.0.0 : [docs/RELEASE_NOTES_ANDROID_v1.0.0.md](docs/RELEASE_NOTES_ANDROID_v1.0.0.md).
 
-> **Version Android (1.0 en préparation)** : une application Android native (Kotlin, Jetpack Compose, overlay système) se trouve dans [`android/`](android) — lecture des sessions média, paroles LRCLIB et lrc.red, overlay par-dessus les autres applications. Architecture, vérifications et publication : [docs/ANDROID.md](docs/ANDROID.md). L'APK 1.0 n'est pas encore publié.
+> **Version Android 1.0 publiée** : une application Android native (Kotlin, Jetpack Compose, overlay système) se trouve dans [`android/`](android) — lecture des sessions média, paroles LRCLIB et lrc.red, overlay par-dessus les autres applications. APK, AAB et `SHA256SUMS` : [release android-v1.0.0](https://github.com/Matheotaku4/Overlayrics/releases/tag/android-v1.0.0) ; architecture, vérifications et publication : [docs/ANDROID.md](docs/ANDROID.md).
 
 ---
 

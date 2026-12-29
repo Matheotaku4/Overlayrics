@@ -1,6 +1,6 @@
 # Overlayrics Android 1.0 — architecture, vérifications et publication
 
-Overlayrics Android est l'application native Android des paroles synchronisées en surimpression : les paroles du morceau joué par le téléphone s'affichent au-dessus de toutes les applications, sans voler le focus ni intercepter les touches. Le projet vit dans [`android/`](../android) ; il est en version **1.0.0** (versionCode 1) : le job `build` du workflow tourne sur `main`, et la release GitHub se publie avec la branche ou le tag `android-v1.0.0` (voir §8).
+Overlayrics Android est l'application native Android des paroles synchronisées en surimpression : les paroles du morceau joué par le téléphone s'affichent au-dessus de toutes les applications, sans voler le focus ni intercepter les touches. Le projet vit dans [`android/`](../android) ; la version **1.0.0** (versionCode 1) est publiée dans la [release GitHub `android-v1.0.0`](https://github.com/Matheotaku4/Overlayrics/releases/tag/android-v1.0.0) (APK, AAB, `SHA256SUMS`, notes de version) ; voir §8 pour le détail et les vérifications.
 
 Ce document décrit l'architecture (lecture des médias, paroles, overlay, rendu), les autorisations, ce qui a été vérifié dans la machine de développement et comment publier la 1.0.
 
@@ -191,10 +191,11 @@ Machine de développement : Linux x86_64 sans appareil ni émulateur Android (JD
 - `./gradlew assembleDebug` : APK debug de 8,9 Mo.
 - `./gradlew assembleRelease` : R8 et réduction des ressources, APK release **non signé** d'environ 0,92 Mo sans clé de signature (voir §8).
 - `./gradlew assembleRelease bundleRelease` avec une clé de test jetable (supprimée ensuite) : `app-release.apk` (0,93 Mo) et `app-release.aab` (2,1 Mo) signés ; `apksigner verify` confirme la signature, `aapt2 dump badging` confirme `io.github.matheotaku4.overlayrics`, `versionCode=1`, `versionName=1.0.0`, `minSdk 26`, `targetSdk 35` et les cinq autorisations attendues.
+- `./gradlew testDebugUnitTest assembleRelease bundleRelease` avec la clé de release (`android/overlayrics-release.jks`) : **BUILD SUCCESSFUL**, 91 tests ; APK de 928 483 octets et AAB de 2 149 188 octets signés, `apksigner verify` (schéma v2, certificat `CN=Overlayrics, O=Matheotaku4`, SHA-256 `29:DB:…:EC:58`) et `jarsigner -verify` (exit 0) OK.
 - `./gradlew lintDebug` (après les correctifs d'audit) : 0 erreur ; 19 avertissements, tous informatifs : versions plus récentes disponibles pour AGP et les bibliothèques AndroidX (versions choisies de fin 2024, testées ensemble) et dossier `mipmap-anydpi-v26` signalé comme redondant avec `minSdk 26` (il reste nécessaire : Android n'accepte l'icône adaptative que dans un dossier `-v26`).
 - **Fournisseurs en réel** depuis la VM avec `UrlConnectionHttpFetcher` (test temporaire, non conservé) : « Killer Queen » (Queen) → LRCLIB renvoie un LRC ligne par ligne (43 lignes, 2 670 ms → 164 830 ms), lrc.red renvoie un LRC enrichi mot à mot (48 lignes, crédit `Lyrics from lrc.red`, titre/artiste/durée 181 024 ms) ; `LyricsRepository.load` trouve puis sert depuis le cache au second appel.
 
-**Workflow GitHub :** le job `build` a tourné sur `main` (commit `2782021`) : tests, APK debug, APK/AAB release non signés et dépôt des artefacts, tout est vert. Le job `release` (clé de signature, APK et AAB signés, vérification des signatures, `SHA256SUMS`, release GitHub, suppression de la branche) n'a pas encore tourné sur GitHub : il est validé par la publication `android-v1.0.0` (voir §8) ; ses commandes ont été rejouées en local sur les fichiers signés avec la vraie clé.
+**Workflow GitHub :** le job `build` tourne sur `main` (sans filtre de chemins sur `push` ; run vert sur `13f6c44` : tests, APK debug, APK/AAB release, artefacts). Le job `release` a tourné sur la branche `android-v1.0.0` (run [52530165532](https://github.com/Matheotaku4/Overlayrics/actions/runs/52530165532)) : clé déchiffrée, 91 tests, APK et AAB signés, signatures vérifiées, release publiée, AAB déposé en artéfact, branche supprimée — toutes les étapes vertes. La release publiée a été téléchargée et contrôlée : `sha256sum -c SHA256SUMS` OK pour l'APK et l'AAB, `apksigner verify` (schéma v2, certificat `CN=Overlayrics, O=Matheotaku4`, SHA-256 `29:DB:96:85:BC:43:CD:6F:8A:BA:B8:1C:AA:51:D4:54:8C:88:6E:07:62:1F:15:2B:EE:FC:A0:96:46:7F:EC:58`), `aapt2 dump badging` (`io.github.matheotaku4.overlayrics`, `versionCode=1`, `versionName=1.0.0`, `minSdkVersion 26`, `targetSdkVersion 35`), `jarsigner -verify` et `keytool -printcert` OK pour l'AAB, et le corps de la release est identique à [`docs/RELEASE_NOTES_ANDROID_v1.0.0.md`](RELEASE_NOTES_ANDROID_v1.0.0.md).
 
 **Non vérifié (aucun appareil ni émulateur ici) :**
 
@@ -212,20 +213,23 @@ Machine de développement : Linux x86_64 sans appareil ni émulateur Android (JD
 
 ### État actuel
 
-- `versionName = "1.0.0"`, `versionCode = 1` dans [`android/app/build.gradle.kts`](../android/app/build.gradle.kts).
-- Notes de version : [`docs/RELEASE_NOTES_ANDROID_v1.0.0.md`](RELEASE_NOTES_ANDROID_v1.0.0.md).
-- Workflow : [`.github/workflows/android.yml`](../.github/workflows/android.yml) ; le job `build` tourne sur `main`, le job `release` sur `android-v1.0.0`.
-- Clé de signature de release : `android/overlayrics-release.jks` (RSA 4096, alias `overlayrics`, PKCS12, valide 10 000 jours), avec `android/keystore.properties` et `android/keystore.b64` (base64 pour `ANDROID_KEYSTORE_BASE64`) — fichiers ignorés par git, à sauvegarder hors du dépôt. Empreinte SHA-256 du certificat : `29:DB:96:85:BC:43:CD:6F:8A:BA:B8:1C:AA:51:D4:54:8C:88:6E:07:62:1F:15:2B:EE:FC:A0:96:46:7F:EC:58`.
-- La release GitHub `android-v1.0.0` reste à déclencher après avoir renseigné les quatre secrets ci-dessous dans GitHub.
+- **Release GitHub publiée le 29 décembre 2026** : [`android-v1.0.0`](https://github.com/Matheotaku4/Overlayrics/releases/tag/android-v1.0.0) (« Overlayrics Android 1.0.0 »), tag `android-v1.0.0` sur le commit `13f6c44f4bd926370c3e46160be286d8ffbe622a` (`main`), branche `android-v1.0.0` supprimée après publication, run Actions [52530165532](https://github.com/Matheotaku4/Overlayrics/actions/runs/52530165532) vert (jobs `build` et `release`). Assets publiés :
+  - `overlayrics-android-v1.0.0.apk` — 928 483 octets, SHA-256 `7a9133ed77c680cbfaad39c9ec59642f5bcecacfe1f2823788db25b882d691ac` (schéma v2, certificat `CN=Overlayrics, O=Matheotaku4`, SHA-256 `29:DB:…:EC:58`) ;
+  - `overlayrics-android-v1.0.0.aab` — 2 149 188 octets, SHA-256 `70bcf02e5053cfecb8a83d4f28590e9b59b7e1d0b7c813f9c10d9167b9215007` (signé avec la même clé) ;
+  - `SHA256SUMS` — 194 octets (une ligne par fichier ; `sha256sum -c SHA256SUMS` OK sur les deux téléchargements) ;
+  - notes de version : le corps de la release est identique à [`docs/RELEASE_NOTES_ANDROID_v1.0.0.md`](RELEASE_NOTES_ANDROID_v1.0.0.md).
+- `versionName = "1.0.0"`, `versionCode = 1` dans [`android/app/build.gradle.kts`](../android/app/build.gradle.kts) ; l'APK publié déclare `io.github.matheotaku4.overlayrics`, `minSdkVersion 26`, `targetSdkVersion 35`.
+- Workflow : [`.github/workflows/android.yml`](../.github/workflows/android.yml) ; le job `build` tourne sur `main`, le job `release` sur `android-v*`.
+- Clé de signature de release : `android/overlayrics-release.jks` (RSA 4096, alias `overlayrics`, PKCS12, valide 10 000 jours), avec `android/keystore.properties` et `android/keystore.b64` (base64 pour `ANDROID_KEYSTORE_BASE64`) — fichiers ignorés par git, à sauvegarder hors du dépôt. Empreinte SHA-256 du certificat : `29:DB:96:85:BC:43:CD:6F:8A:BA:B8:1C:AA:51:D4:54:8C:88:6E:07:62:1F:15:2B:EE:FC:A0:96:46:7F:EC:58`. Les quatre secrets GitHub Actions sont configurés dans le dépôt.
 
 ### Option A — release GitHub (recommandée pour publier tout de suite)
 
-Le workflow `Android` :
+Le workflow `Android` (déclenché aussi à la main par `workflow_dispatch`) :
 
-- sur `push` vers `main` (chemins `android/**`, `fastlane/**`, workflow, docs Android) et sur pull request : lance les tests, construit l'APK debug et l'APK/AAB release (signé si les quatre secrets sont présents, sinon non signé) et les dépose en artefacts ; le secret `ANDROID_KEYSTORE_BASE64` est exposé en variable d'environnement `KEYSTORE_B64` pour être testé dans un `if` (le contexte `secrets` n'y est pas lisible) ;
+- sur `push` vers `main` (sans filtre de chemins) et sur pull request (chemins `android/**` et workflow) : lance les tests, construit l'APK debug et l'APK/AAB release (signé si les quatre secrets sont présents, sinon non signé) et les dépose en artefacts ; le secret `ANDROID_KEYSTORE_BASE64` est exposé en variable d'environnement `KEYSTORE_B64` pour être testé dans un `if` (le contexte `secrets` n'y est pas lisible) ;
 - sur un tag `android-v*` **ou une branche `android-v*`** (par exemple `android-v1.0.0`) : vérifie que le nom correspond à `versionName`, exige la clé de signature, construit l'APK et l'AAB release signés, crée le tag `android-v1.0.0` s'il manque (cas d'une branche), vérifie la signature des deux fichiers, publie la release GitHub `Overlayrics Android 1.0.0` avec `overlayrics-android-v1.0.0.apk`, `overlayrics-android-v1.0.0.aab` et `SHA256SUMS` (empreintes SHA-256 des deux fichiers), puis supprime la branche `android-v1.0.0` ; l'AAB est aussi déposé en artéfact de workflow.
 
-Secrets à créer dans GitHub (Settings → Secrets and variables → Actions) :
+Secrets dans GitHub (Settings → Secrets and variables → Actions) — les quatre sont configurés dans le dépôt :
 
 | Secret | Contenu |
 | --- | --- |
@@ -234,7 +238,7 @@ Secrets à créer dans GitHub (Settings → Secrets and variables → Actions) :
 | `ANDROID_KEY_ALIAS` | Alias de la clé |
 | `ANDROID_KEY_PASSWORD` | Mot de passe de la clé |
 
-Création de la clé (à faire une fois, à conserver précieusement : sans elle, plus de mise à jour possible) :
+Création de la clé (déjà faite pour la 1.0 ; à conserver précieusement : sans elle, plus de mise à jour possible) :
 
 ```bash
 keytool -genkeypair -v -keystore overlayrics.jks -alias overlayrics \
@@ -243,7 +247,7 @@ keytool -genkeypair -v -keystore overlayrics.jks -alias overlayrics \
 base64 -w0 overlayrics.jks   # à coller dans ANDROID_KEYSTORE_BASE64
 ```
 
-Les mêmes valeurs peuvent être fournies localement via `android/keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`, fichier ignoré par git) ou les variables `OVERLAYRICS_KEYSTORE`, `OVERLAYRICS_KEYSTORE_PASSWORD`, `OVERLAYRICS_KEY_ALIAS`, `OVERLAYRICS_KEY_PASSWORD` ; sans clé, `assembleRelease` produit un APK non signé.
+Les mêmes valeurs peuvent être fournies localement via `android/keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`, fichier ignoré par git) ou les variables `OVERLAYRICS_KEYSTORE`, `OVERLAYRICS_KEYSTORE_PASSWORD`, `OVERLAYRICS_KEY_ALIAS`, `OVERLAYRICS_KEY_PASSWORD` ; sans clé, `assembleRelease` produit un APK non signé. Pour la 1.0, ces fichiers sont `android/overlayrics-release.jks`, `android/keystore.properties` et `android/keystore.b64` (tous ignorés par git).
 
 Publication :
 
@@ -254,7 +258,7 @@ git push origin android-v1.0.0                # tag -> release
 #   (la branche est supprimée automatiquement après la publication)
 ```
 
-Vérifier ensuite la release (APK, AAB + `SHA256SUMS`), la télécharger, comparer les empreintes (fichiers et certificat, voir §8) et l'installer sur un appareil (section 7).
+La release publiée est ici : [github.com/Matheotaku4/Overlayrics/releases/tag/android-v1.0.0](https://github.com/Matheotaku4/Overlayrics/releases/tag/android-v1.0.0). Pour vérifier une release (APK, AAB + `SHA256SUMS`) : télécharger les trois fichiers, lancer `sha256sum -c SHA256SUMS`, comparer l'empreinte du certificat (voir ci-dessus) et installer l'APK sur un appareil (section 7).
 
 ### Option B — F-Droid
 
