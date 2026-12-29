@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2777,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics-core"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "dirs",
  "image",
@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "overlayrics-render"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "braccato-core-rs",

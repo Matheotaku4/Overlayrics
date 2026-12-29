@@ -12,6 +12,8 @@ class OverlayricsApp : Application() {
         private set
     lateinit var repository: LyricsRepository
         private set
+    lateinit var http: UrlConnectionHttpFetcher
+        private set
     lateinit var userAgent: String
         private set
 
@@ -19,9 +21,10 @@ class OverlayricsApp : Application() {
         super.onCreate()
         settings = SettingsStore(this)
         userAgent = "Overlayrics/${BuildConfig.VERSION_NAME} (Android; $PROJECT_URL)"
+        http = UrlConnectionHttpFetcher(userAgent)
         repository = LyricsRepository(
             cacheDir = File(cacheDir, "lyrics"),
-            http = UrlConnectionHttpFetcher(userAgent),
+            http = http,
             appVersion = BuildConfig.VERSION_NAME,
         )
     }

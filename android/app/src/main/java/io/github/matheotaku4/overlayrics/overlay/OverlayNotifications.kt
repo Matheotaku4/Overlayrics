@@ -27,7 +27,7 @@ class OverlayNotifications(private val context: Context) {
         manager.createNotificationChannel(channel)
     }
 
-    fun build(track: TrackUi?): Notification {
+    fun build(track: TrackUi?, editMode: Boolean = false): Notification {
         val openIntent = PendingIntent.getActivity(
             context,
             0,
@@ -41,12 +41,18 @@ class OverlayNotifications(private val context: Context) {
             Intent(context, OverlayService::class.java).setAction(OverlayService.ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val editIntent = PendingIntent.getService(
+            context,
+            2,
+            Intent(context, OverlayService::class.java).setAction(OverlayService.ACTION_TOGGLE_EDIT),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val text = if (track != null && track.title.isNotBlank()) {
             listOf(track.title, track.artist).filter { it.isNotBlank() }.joinToString(" — ")
         } else {
             context.getString(R.string.notification_text)
         }
-        return NotificationCompat.Builder(context, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_note)
             .setContentTitle(context.getString(R.string.notification_title))
             .setContentText(text)
@@ -56,14 +62,16 @@ class OverlayNotifications(private val context: Context) {
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(0, if (editMode) "Terminer l'édition" else "Édition", editIntent)
+            .addAction(0, "Paroles", openIntent)
             .addAction(0, context.getString(R.string.notification_stop), stopIntent)
-            .build()
+        return builder.build()
     }
 
     /** Met à jour la notification ; sans autorisation de notification, reste silencieux. */
-    fun update(track: TrackUi?) {
+    fun update(track: TrackUi?, editMode: Boolean = false) {
         try {
-            manager.notify(NOTIFICATION_ID, build(track))
+            manager.notify(NOTIFICATION_ID, build(track, editMode))
         } catch (_: SecurityException) {
             // Notifications refusées : le service au premier plan reste actif.
         }

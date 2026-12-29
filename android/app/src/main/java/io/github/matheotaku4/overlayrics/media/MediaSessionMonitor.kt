@@ -2,6 +2,7 @@ package io.github.matheotaku4.overlayrics.media
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -13,19 +14,23 @@ import android.os.SystemClock
 /**
  * Lit les MediaSession actives (Spotify, YouTube Music, lecteurs locaux…).
  *
- * - Choisit la session via [SessionPicker] (celle qui joue, sinon celle déjà
- *   suivie, sinon la première avec un titre ou un artiste).
+ * - Choisit la session via [SessionPicker] (lecteur préféré, sinon celle qui
+ *   joue, sinon celle déjà suivie, sinon la première avec un titre ou un
+ *   artiste).
  * - Émet un état complet à chaque changement de lecture ou de métadonnées, et
- *   `null` quand plus aucune session n'expose de morceau.
+ *   `null` quand plus aucune session n'expose de morceau ; expose aussi la
+ *   liste des lecteurs actifs pour le choix du lecteur préféré.
+ * - Transmet la pochette du lecteur (octets ou URI) pour l'affichage Panneau.
  * - La position est estimée à l'heure d'émission à partir de
- *   `PlaybackState.position`, `playbackSpeed` et `lastPositionUpdateTime`
- *   (même base `elapsedRealtime` que [PlaybackClock]).
+ *   `PlaybackState.position`, `playbackSpeed` et `lastPositionUpdateTime`.
  *
  * Sans accès aux notifications, l'enregistrement échoue proprement
  * (`SecurityException`) et l'overlay réessaie toutes les 2 s.
  */
 class MediaSessionMonitor(
     context: Context,
+    private val preferredPlayer: () -> String = { "" },
+    private val onPlayers: (List<PlayerInfo>) -> Unit = {},
     private val onNowPlaying: (NowPlaying?) -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -71,6 +76,11 @@ class MediaSessionMonitor(
         unregisterListener()
         registered = false
         lastEmitted = null
+    }
+
+    /** Relit la session à suivre (après un changement de lecteur préféré). */
+    fun reconsider() {
+        if (registered) selectAndEmit()
     }
 
     private fun scheduleRetry() {
@@ -132,6 +142,17 @@ class MediaSessionMonitor(
         callbacks.clear()
     }
 
+    private fun candidateOf(controller: MediaController): SessionCandidate {
+        val pkg = controller.packageName.orEmpty()
+        val token = controller.sessionToken.toString()
+        return SessionCandidate(
+            id = if (pkg.isNotEmpty()) pkg else token,
+            playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING,
+            hasMetadata = hasMetadata(controller),
+            packageName = pkg,
+        )
+    }
+
     private fun updateSessions(list: List<MediaController>) {
         clearCallbacks()
         controllers = list
@@ -143,22 +164,51 @@ class MediaSessionMonitor(
                 // Session disparue entre-temps.
             }
         }
+        emitPlayers()
         selectAndEmit()
     }
 
-    private fun selectAndEmit() {
-        val candidates = controllers.map { controller ->
-            SessionCandidate(
-                id = controller.sessionToken.toString(),
-                playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING,
-                hasMetadata = hasMetadata(controller),
+    private fun emitPlayers() {
+        val players = controllers.map { controller ->
+            val pkg = controller.packageName.orEmpty()
+            val candidate = candidateOf(controller)
+            PlayerInfo(
+                id = pkg,
+                label = appLabel(pkg),
+                playing = candidate.playing,
+                hasMetadata = candidate.hasMetadata,
             )
+        }.distinctBy { it.id }.filter { it.id.isNotEmpty() }
+        onPlayers(players)
+    }
+
+    private fun appLabel(pkg: String): String {
+        if (pkg.isEmpty()) return "Lecteur"
+        return try {
+            val pm = appContext.packageManager
+            val info = pm.getApplicationInfo(pkg, 0)
+            pm.getApplicationLabel(info).toString()
+        } catch (_: PackageManager.NameNotFoundException) {
+            pkg
+        } catch (_: Exception) {
+            pkg
         }
-        val chosenId = SessionPicker.pick(candidates, selected?.sessionToken?.toString())?.id
+    }
+
+    private fun selectAndEmit() {
+        val candidates = controllers.map { candidateOf(it) }
+        val chosenId = SessionPicker.pick(
+            candidates,
+            selected?.let { if (it.packageName.isNotEmpty()) it.packageName else it.sessionToken.toString() },
+            preferredPlayer(),
+        )?.id
         selected = if (chosenId == null) {
             null
         } else {
-            controllers.firstOrNull { it.sessionToken.toString() == chosenId }
+            controllers.firstOrNull {
+                val pkg = it.packageName.orEmpty()
+                (if (pkg.isNotEmpty()) pkg else it.sessionToken.toString()) == chosenId
+            }
         }
         emit()
     }
@@ -172,13 +222,21 @@ class MediaSessionMonitor(
             }
             return
         }
-        if (now == lastEmitted) return
+        if (now.sameState(lastEmitted)) return
         lastEmitted = now
         onNowPlaying(now)
     }
 
-    private fun hasMetadata(controller: MediaController): Boolean {
-        val metadata = controller.metadata ?: return false
+    private fun hasMetadata(controller: MediaController): Boolean = metadataOf(controller) != null
+
+    private data class Meta(val title: String, val artist: String, val album: String)
+
+    private fun metadataOf(controller: MediaController): Meta? {
+        val metadata = try {
+            controller.metadata
+        } catch (_: Exception) {
+            null
+        } ?: return null
         val title = pickString(
             metadata.getString(MediaMetadata.METADATA_KEY_TITLE),
             metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE),
@@ -187,11 +245,16 @@ class MediaSessionMonitor(
             metadata.getString(MediaMetadata.METADATA_KEY_ARTIST),
             metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
         )
-        return title.isNotEmpty() || artist.isNotEmpty()
+        if (title.isEmpty() && artist.isEmpty()) return null
+        return Meta(title, artist, metadata.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty().trim())
     }
 
     private fun buildNowPlaying(controller: MediaController): NowPlaying? {
-        val metadata = controller.metadata
+        val metadata = try {
+            controller.metadata
+        } catch (_: Exception) {
+            null
+        }
         val title = pickString(
             metadata?.getString(MediaMetadata.METADATA_KEY_TITLE),
             metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE),
@@ -203,7 +266,29 @@ class MediaSessionMonitor(
         if (title.isEmpty() && artist.isEmpty()) return null
         val album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty().trim()
         val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
-        val state = controller.playbackState
+        val artUri = pickString(
+            metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI),
+            metadata?.getString(MediaMetadata.METADATA_KEY_ART_URI),
+            metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI),
+        ).takeIf { it.isNotEmpty() }
+        val artBitmap = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        val artBytes = artBitmap?.let { bmp ->
+            try {
+                java.io.ByteArrayOutputStream().use { out ->
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out)
+                    out.toByteArray()
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val state = try {
+            controller.playbackState
+        } catch (_: Exception) {
+            null
+        }
         val playing = state?.state == PlaybackState.STATE_PLAYING
         val speed = state?.playbackSpeed?.takeIf { it.isFinite() && it > 0.05f && it <= 4f } ?: 1f
         val now = SystemClock.elapsedRealtime()
@@ -225,6 +310,9 @@ class MediaSessionMonitor(
             positionMs = position,
             playing = playing,
             speed = speed,
+            playerPackage = controller.packageName.orEmpty(),
+            artUri = artUri,
+            artBytes = artBytes,
         )
     }
 

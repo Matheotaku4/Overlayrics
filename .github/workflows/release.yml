@@ -4,17 +4,19 @@ on:
   push:
     tags:
       - "v*"
-    # A branch named vX.Y.Z also publishes the release: the workflow builds,
-    # creates the tag vX.Y.Z on the pushed commit and removes the branch.
+    # Une branche nommée vX.Y.Z publie aussi la release : le workflow construit
+    # le bureau Linux et Android, crée le tag vX.Y.Z sur le commit poussé,
+    # publie une seule release (tar.gz Linux + APK + AAB + SHA256SUMS) puis
+    # supprime la branche.
     branches:
       - "v*"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  linux:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -47,7 +49,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p overlayrics
 
-      - name: Package
+      - name: Package Linux
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
         run: |
           set -euo pipefail
@@ -60,25 +62,183 @@ jobs:
           install -Dm644 packaging/overlayrics.service "dist/${NAME}/overlayrics.service"
           install -Dm644 packaging/PKGBUILD "dist/${NAME}/PKGBUILD"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
-          (cd dist && sha256sum "${NAME}.tar.gz" > SHA256SUMS)
-          cat dist/SHA256SUMS
+          ls -la dist
 
-      - name: Publish GitHub release
+      - name: Archiver le paquet Linux
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    env:
+      # Clé de signature facultative. Les secrets ne sont pas lisibles dans un
+      # `if` : on les expose en variables d'environnement et on teste `env`.
+      # Sans secrets, l'APK/AAB release reste simplement non signé (la
+      # publication d'une release vX.Y.Z exige la clé).
+      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      OVERLAYRICS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      OVERLAYRICS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      OVERLAYRICS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - uses: android-actions/setup-android@v4
+        with:
+          # v4 n'installe plus le paquet « tools », retiré du dépôt Android.
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+      - name: Vérifier la version et la clé de signature
+        run: |
+          set -euo pipefail
+          FILE_VERSION=$(sed -n 's/^[[:space:]]*versionName = "\(.*\)"/\1/p' app/build.gradle.kts | head -n1)
+          echo "ref=${GITHUB_REF_NAME} versionName=${FILE_VERSION}"
+          case "${GITHUB_REF}" in
+            refs/tags/v*|refs/heads/v*)
+              REF_VERSION="${GITHUB_REF_NAME#v}"
+              if [ "$REF_VERSION" != "$FILE_VERSION" ]; then
+                echo "::error::${GITHUB_REF_NAME} ne correspond pas à versionName=${FILE_VERSION} de android/app/build.gradle.kts"
+                exit 1
+              fi
+              if [ -z "${KEYSTORE_B64:-}" ]; then
+                echo "::error::Secret ANDROID_KEYSTORE_BASE64 manquant (voir docs/ANDROID.md §8)"
+                exit 1
+              fi
+              ;;
+          esac
+      - name: Déchiffrer la clé de signature (si fournie)
+        if: env.KEYSTORE_B64 != ''
+        run: |
+          set -euo pipefail
+          printf '%s' "$KEYSTORE_B64" | base64 -d > keystore.jks
+          echo "OVERLAYRICS_KEYSTORE=keystore.jks" >> "$GITHUB_ENV"
+      - name: Tests unitaires
+        run: ./gradlew --no-daemon --console=plain testDebugUnitTest
+      - name: APK debug
+        run: ./gradlew --no-daemon --console=plain assembleDebug
+      - name: APK et AAB release
+        run: ./gradlew --no-daemon --console=plain assembleRelease bundleRelease
+      - name: Archiver l'APK debug
+        uses: actions/upload-artifact@v4
+        with:
+          name: overlayrics-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Archiver l'APK et l'AAB release
+        uses: actions/upload-artifact@v4
+        with:
+          name: overlayrics-android-release
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/bundle/release/*.aab
+      - name: Préparer les fichiers Android de la release
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
+        working-directory: .
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/overlayrics-android-${GITHUB_REF_NAME}.apk"
+          cp android/app/build/outputs/bundle/release/app-release.aab "dist/overlayrics-android-${GITHUB_REF_NAME}.aab"
+          ls -la dist
+      - name: Vérifier la signature de l'APK et de l'AAB
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
+        working-directory: .
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT="$SDK/build-tools/35.0.0"
+          APK="dist/overlayrics-android-${GITHUB_REF_NAME}.apk"
+          AAB="dist/overlayrics-android-${GITHUB_REF_NAME}.aab"
+          "$BT/apksigner" verify --print-certs "$APK"
+          BADGING="$("$BT/aapt2" dump badging "$APK")"
+          printf '%s\n' "$BADGING" | grep -E "^package:|^minSdkVersion:|^targetSdkVersion:"
+          VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .* versionName='\([^']*\)'.*/\1/p" | head -n1)"
+          EXPECTED="${GITHUB_REF_NAME#v}"
+          if [ "$VERSION_NAME" != "$EXPECTED" ]; then
+            echo "::error::versionName=${VERSION_NAME} au lieu de ${EXPECTED}"
+            exit 1
+          fi
+          keytool -printcert -jarfile "$AAB" | grep -E "Owner:|SHA256:"
+          echo "Signatures APK et AAB vérifiées"
+      - name: Archiver les fichiers Android de la release
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: |
+            dist/overlayrics-android-*.apk
+            dist/overlayrics-android-*.aab
+          if-no-files-found: error
+
+  publish:
+    # Une seule release GitHub pour le bureau Linux et Android : tag vX.Y.Z ou
+    # branche vX.Y.Z. Le tag est créé sur le commit poussé par l'action de
+    # publication ; la branche est supprimée ensuite.
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/v')
+    needs: [linux, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Télécharger les paquets Linux et Android
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "*-dist"
+          merge-multiple: true
+
+      - name: Préparer les notes et les empreintes
+        id: prepare
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          ls -la dist
+          (cd dist && sha256sum *.tar.gz *.apk *.aab > SHA256SUMS && cat SHA256SUMS)
+          NOTES="docs/RELEASE_NOTES_v${VERSION}.md"
+          if [ -f "$NOTES" ]; then
+            cp "$NOTES" release-body.md
+          else
+            printf '# Overlayrics %s\n\nRelease unifiée : bureau Linux (x86_64) et Android (APK et AAB).\n' "$VERSION" > release-body.md
+          fi
+
+      - name: Publier la release GitHub
         uses: softprops/action-gh-release@v2
         with:
-          # On a vX.Y.Z branch push, the action creates the missing tag on the
-          # pushed commit; on a tag push, the tag already exists.
+          # Sur une branche vX.Y.Z, l'action crée le tag vX.Y.Z sur le commit
+          # poussé ; sur un tag poussé, le tag existe déjà.
           tag_name: ${{ github.ref_name }}
           target_commitish: ${{ github.sha }}
-          # Notes rédigées pour la 0.9.1 (préfixées aux notes générées par GitHub).
-          body_path: docs/RELEASE_NOTES_v0.9.1.md
+          name: Overlayrics ${{ steps.prepare.outputs.version }}
+          body_path: release-body.md
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
+            dist/*.apk
+            dist/*.aab
             dist/SHA256SUMS
 
-      - name: Remove the version branch once published
+      - name: Supprimer l'ancienne release Android séparée
+        # La release android-v1.0.0 (Android seul) est remplacée par la release
+        # unifiée v1.0.0 qui contient le bureau et Android.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete android-v1.0.0 --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag || true
+
+      - name: Supprimer la branche de version une fois publiée
         if: startsWith(github.ref, 'refs/heads/v')
         continue-on-error: true
         env:

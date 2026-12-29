@@ -6,9 +6,9 @@ Paroles synchronisées en surimpression pour **KDE Plasma 6 (Wayland)**. Overlay
 
 Application **100 % Rust native** : pas d'Electron, pas de Tauri, pas de webview. Le rendu passe par `wgpu` et `cosmic-text`, la surface par `wlr-layer-shell`, les médias par D-Bus (`zbus`), le tray par StatusNotifierItem (`ksni`) et les réglages par `egui`/`eframe` dans un processus séparé.
 
-Site officiel (en anglais) : [matheotaku4.github.io/Overlayrics](https://matheotaku4.github.io/Overlayrics/). Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE). Notes de version 0.9.1 : [docs/RELEASE_NOTES_v0.9.1.md](docs/RELEASE_NOTES_v0.9.1.md) (0.9.0 : [docs/RELEASE_NOTES_v0.9.0.md](docs/RELEASE_NOTES_v0.9.0.md)). Notes de version Android 1.0.0 : [docs/RELEASE_NOTES_ANDROID_v1.0.0.md](docs/RELEASE_NOTES_ANDROID_v1.0.0.md).
+Site officiel (en anglais) : [matheotaku4.github.io/Overlayrics](https://matheotaku4.github.io/Overlayrics/). Licence : **GPL-3.0-or-later**. Voir [LICENSE](LICENSE). Notes de version 1.0.0 (bureau Linux et Android) : [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md) (0.9.1 : [docs/RELEASE_NOTES_v0.9.1.md](docs/RELEASE_NOTES_v0.9.1.md), 0.9.0 : [docs/RELEASE_NOTES_v0.9.0.md](docs/RELEASE_NOTES_v0.9.0.md)).
 
-> **Version Android 1.0 publiée** : une application Android native (Kotlin, Jetpack Compose, overlay système) se trouve dans [`android/`](android) — lecture des sessions média, paroles LRCLIB et lrc.red, overlay par-dessus les autres applications. APK, AAB et `SHA256SUMS` : [release android-v1.0.0](https://github.com/Matheotaku4/Overlayrics/releases/tag/android-v1.0.0) ; architecture, vérifications et publication : [docs/ANDROID.md](docs/ANDROID.md).
+> **Version 1.0.0 : bureau et Android dans la même release** — la [release v1.0.0](https://github.com/Matheotaku4/Overlayrics/releases/tag/v1.0.0) contient l'archive Linux (`overlayrics-v1.0.0-x86_64-linux.tar.gz`), l'APK Android (`overlayrics-android-v1.0.0.apk`), l'AAB (`overlayrics-android-v1.0.0.aab`) et un seul `SHA256SUMS`. L'application Android native (Kotlin, Jetpack Compose, overlay système) se trouve dans [`android/`](android) ; elle reprend **les fonctions et les animations du bureau** : trois styles (Karaoké, Défilement, Panneau latéral avec pochette), animations Better Lyrics (balayage doux par mot et par syllabe, halo, oscillation, vague de lettres, focus des lignes, défilement chronométré, scène Karaoké), cinq sources (Better Lyrics, Unison, LRCLIB, YouLyPlus, lrc.red), TTML et KPoe, choix manuel et import, pochettes, préréglages, mode édition tactile et apprentissage du décalage par lecteur. Limites : rendu Kotlin/Canvas (Braccato non embarqué), décalage automatique par apprentissage par lecteur, pas de mises à jour intégrées, bidi partiel. Architecture, vérifications et publication : [docs/ANDROID.md](docs/ANDROID.md).
 
 ---
 
@@ -101,17 +101,17 @@ sudo install -Dm644 packaging/io.github.matheotaku4.Overlayrics.desktop /usr/sha
 
 ### Paquet de release
 
-Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v0.9.1`). Il vérifie que le tag correspond à la version de `Cargo.toml`, lance les tests, compile en mode release, puis publie une archive `overlayrics-vX.Y.Z-x86_64-linux.tar.gz` avec `SHA256SUMS` :
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) se déclenche sur chaque tag `v*` (par exemple `v1.0.0`). Il vérifie que le tag correspond à la version de `Cargo.toml` et à `versionName` Android, lance les tests Rust et Android, compile les deux versions, puis publie **une seule release** `vX.Y.Z` contenant l'archive Linux `overlayrics-vX.Y.Z-x86_64-linux.tar.gz`, l'APK `overlayrics-android-vX.Y.Z.apk`, l'AAB `overlayrics-android-vX.Y.Z.aab` et le `SHA256SUMS` commun :
 
 ```bash
-git tag v0.9.1 && git push origin v0.9.1   # déclenche la release
+git tag v1.0.0 && git push origin v1.0.0   # déclenche la release
 ```
 
-Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v0.9.1`) : il vérifie la version de `Cargo.toml`, lance les tests, construit et publie la release, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag.
+Le workflow accepte aussi une branche nommée `vX.Y.Z` (par exemple `v1.0.0`) : il vérifie les deux versions, construit et publie la release unifiée, crée le tag `vX.Y.Z` sur le commit poussé s'il manque, puis supprime la branche. C'est utile quand l'outil de développement ne permet pas de pousser de tag. La publication remplace l'ancienne release Android séparée `android-v1.0.0` (release et tag supprimés automatiquement) ; le workflow Android séparé ne fait plus que la CI.
 
 ```bash
-tar -xzf overlayrics-v0.9.1-x86_64-linux.tar.gz
-cd overlayrics-v0.9.1-x86_64-linux
+tar -xzf overlayrics-v1.0.0-x86_64-linux.tar.gz
+cd overlayrics-v1.0.0-x86_64-linux
 install -Dm755 overlayrics ~/.local/bin/overlayrics
 install -Dm644 io.github.matheotaku4.Overlayrics.desktop ~/.local/share/applications/io.github.matheotaku4.Overlayrics.desktop
 ```
@@ -365,7 +365,7 @@ crates/
   app/     overlayrics        binaire : démon, overlay layer-shell, MPRIS/BlueZ, sortie
                               PipeWire/BlueZ, tray, raccourcis, client CLI, réglages egui
 site/                        site de présentation en anglais (GitHub Pages)
-android/                     application Android 1.0 (Kotlin, Compose, overlay système)
+android/                     application Android 1.0.0 (Kotlin, Compose, overlay système), même version que le bureau
 docs/                        notes de version, références d'animation, guide de test KDE, doc Android
 ```
 
@@ -377,12 +377,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo run -p overlayrics -- --help
 
-cd android && ./gradlew testDebugUnitTest assembleDebug   # Android : 91 tests JVM + APK debug (JDK 17, SDK 35)
+cd android && ./gradlew testDebugUnitTest assembleDebug   # Android : 188 tests JVM + APK debug (JDK 17, SDK 35)
 ```
 
 Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exécute le formatage, Clippy et les tests sur `main` et sur chaque pull request. Il tourne sur GitHub depuis le commit `d4b0f01` (exécutions réussies).
 
 ### État des vérifications
+
+- **1.0.0** : release unifiée bureau Linux + Android (`v1.0.0`) ; côté Android, parité de fonctions et d'animations avec le bureau (trois styles dont Panneau latéral, animations Better Lyrics portées de `site/app.js` avec les mêmes constantes, cinq sources dont Better Lyrics, Unison et YouLyPlus, TTML et KPoe, choix manuel et import, pochettes lecteur / iTunes / Cover Art Archive, préréglages, décalage appris par lecteur, mode édition tactile, états vides et notification à trois actions) ; 188 tests JVM Android, APK et AAB signés (`versionCode 2`, `versionName 1.0.0`) — détail dans [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md) et [docs/ANDROID.md](docs/ANDROID.md) ;
 
 Le développement a été réalisé dans une machine virtuelle **sans compositeur Wayland, sans GPU matériel (seul Mesa llvmpipe en Vulkan logiciel), sans bus D-Bus de session et avec seulement Noto Sans et Satoshi (extraite localement de Better Lyrics, non commitée) comme polices**. Ce qui a été réellement vérifié :
 

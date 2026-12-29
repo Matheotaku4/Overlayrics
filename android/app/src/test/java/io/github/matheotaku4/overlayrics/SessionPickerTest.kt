@@ -47,4 +47,20 @@ class SessionPickerTest {
         assertNull(SessionPicker.pick(listOf(radio), currentId = null))
         assertEquals("youtube", SessionPicker.pick(listOf(radio, youtube), currentId = null)?.id)
     }
+
+    @Test
+    fun preferredPlayerWinsOverCurrentAndOtherPaused() {
+        val a = SessionCandidate("app.a", playing = false, hasMetadata = true, packageName = "app.a")
+        val b = SessionCandidate("app.b", playing = true, hasMetadata = true, packageName = "app.b")
+        // Le lecteur préféré en pause l'emporte sur un autre lecteur en pause.
+        assertEquals("app.a", SessionPicker.pick(listOf(a, b.copy(playing = false)), currentId = "app.b", preferredPlayer = "app.a")?.id)
+        // Mais pas sur un autre lecteur qui joue réellement.
+        assertEquals("app.b", SessionPicker.pick(listOf(a, b), currentId = "app.b", preferredPlayer = "app.a")?.id)
+        // Préféré qui joue : prioritaire.
+        assertEquals("app.a", SessionPicker.pick(listOf(a.copy(playing = true), b), currentId = "app.b", preferredPlayer = "app.a")?.id)
+        // Préféré sans morceau : ignoré.
+        assertEquals("app.b", SessionPicker.pick(listOf(a.copy(hasMetadata = false), b), currentId = null, preferredPlayer = "app.a")?.id)
+        // Préféré absent : comportement normal.
+        assertEquals("app.b", SessionPicker.pick(listOf(a, b), currentId = null, preferredPlayer = "app.zzz")?.id)
+    }
 }

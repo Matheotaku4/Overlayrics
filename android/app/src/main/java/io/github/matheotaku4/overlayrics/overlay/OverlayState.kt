@@ -1,6 +1,7 @@
 package io.github.matheotaku4.overlayrics.overlay
 
 import io.github.matheotaku4.overlayrics.lyrics.SyncLevel
+import io.github.matheotaku4.overlayrics.media.PlayerInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /** Morceau en cours tel que l'écran de réglages l'affiche. */
@@ -30,4 +31,8 @@ object OverlayState {
     val serviceRunning = MutableStateFlow(false)
     val nowPlaying = MutableStateFlow<TrackUi?>(null)
     val lyrics = MutableStateFlow<LyricsUiState>(LyricsUiState.Idle)
+    /** Lecteurs média actifs (pour le choix du lecteur préféré). */
+    val players = MutableStateFlow<List<PlayerInfo>>(emptyList())
+    /** Lecteur suivi (paquet) : clé des décalages appris et du lecteur préféré. */
+    val currentOutput = MutableStateFlow("")
 }

@@ -1,0 +1,3 @@
+Version 1.0.0 publiée dans la même release que le bureau Linux.
+Mêmes styles (Karaoké, Défilement, Panneau latéral) et mêmes animations Better Lyrics (balayage par mot, halo, vague de lettres, défilement chronométré).
+Préréglages, cinq sources de paroles, choix manuel et import LRC/TTML, pochettes, mode édition et décalage automatique.

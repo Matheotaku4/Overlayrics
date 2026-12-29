@@ -1,0 +1,3 @@
+Version 1.0.0, released together with the Linux desktop version.
+Same styles (Karaoke, Scroll, Side panel) and same Better Lyrics animations (word sweep, glow, letter wave, timed scroll).
+Presets, five lyrics sources, manual choice and LRC/TTML import, cover art, edit mode and automatic offset.
